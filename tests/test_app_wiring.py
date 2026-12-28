@@ -19,7 +19,7 @@ from awards_bot.config import load_settings
 from awards_bot.models import GatewayError
 from awards_bot.store import get_message
 
-from conftest import make_event
+from conftest import dash_lines, make_event
 
 UTC = timezone.utc
 
@@ -283,17 +283,17 @@ async def test_startup_recovers_inflight_archive_without_duplicate_header(
             user_id=501,
         )
     )
-    # Simula un crash dopo intestazione e marcatore ma prima dell'inoltro.
+    # Simula un crash dopo la linea di apertura ma prima dell'inoltro.
     gateway.fail_next("forward", 10, GatewayError("network", retryable=True))
     await runtime.archive.archive_message(group, 10, "manual")
     with db.transaction() as conn:
         conn.execute("UPDATE messages SET archive_state = 'sending' WHERE message_id = 10")
-    headers_before = len([t for t in gateway.channel_texts() if "Archivio messaggio" in t])
-    assert headers_before == 1
+    separators_before = len(dash_lines(gateway.channel_texts()))
+    assert separators_before == 1  # linea di apertura già inviata
     restarted = BotRuntime(runtime.settings, db, gateway, clock)
     await restarted.recover_startup()
     with db.read() as conn:
         row = get_message(conn, group, 10)
         assert row.archive_state == "archived"
-    assert len([t for t in gateway.channel_texts() if "Archivio messaggio" in t]) == 1
+    assert len(dash_lines(gateway.channel_texts())) == 2  # apertura + chiusura, senza duplicati
     assert gateway.forwarded_ids() == [10]

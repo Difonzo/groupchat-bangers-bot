@@ -11,7 +11,7 @@ from awards_bot.models import SentPoll
 from awards_bot.store import get_message, total_reactions
 from awards_bot.timeutil import ensure_utc, to_iso
 
-from conftest import make_event
+from conftest import dash_lines, make_event
 
 UTC = timezone.utc
 GROUP = -1001111111111
@@ -61,20 +61,28 @@ async def test_individual_reactions_threshold_archive_once(runtime, gateway, clo
         assert row.archive_context_complete == 1
 
     texts = gateway.channel_texts()
-    header = [t for t in texts if "Archivio messaggio" in t]
-    assert len(header) == 1
-    assert "Data: 15/11/2026 13:00 (Europe/Rome)" in header[0]
-    assert "Reaction: 5 · Risposte dirette: 0" in header[0]
-    assert "soglia reaction raggiunta (5)" in header[0]
-    assert "Candidato" in header[0]
-    assert any(t == "-" * 32 for t in texts)
+    lines = dash_lines(texts)
+    assert len(lines) == 2
+    # Apertura: link cliccabile al messaggio originale nel gruppo.
+    assert "Apri nel gruppo" in lines[0]
+    assert "🔗" in lines[0]
+    assert "https://t.me/c/1111111111/100" in lines[0]
+    opening_message = next(
+        m for m in gateway.sent_to(runtime.settings.private_channel_id)
+        if "Apri nel gruppo" in m.text
+    )
+    assert opening_message.parse_mode == "HTML"
+    # Chiusura: semplice linea di trattini.
+    assert lines[1] == "-" * 32
+    assert not any("Archivio messaggio" in t for t in texts)
+    assert not any("Candidato:" in t for t in texts)
 
     # Una reaction successiva aggiorna i metadati ma non duplica l'archivio.
     await runtime.processor.handle_reaction(
         ReactionEvent(21, group, 100, (), ("emoji:🔥",))
     )
     assert gateway.forwarded_ids() == [100]
-    assert len([t for t in gateway.channel_texts() if "Archivio messaggio" in t]) == 1
+    assert len(dash_lines(gateway.channel_texts())) == 2
     with runtime.db.read() as conn:
         assert total_reactions(conn, group, 100) == 6
 
@@ -191,8 +199,7 @@ async def test_aggregate_update_for_unknown_prestart_message_marks_partial(
         assert row.date_utc == to_iso(original_date)
     texts = gateway.channel_texts()
     assert any("Contesto incompleto" in t for t in texts)
-    header = [t for t in texts if "Archivio messaggio" in t][0]
-    assert "Reaction: 5" in header
+    assert len(dash_lines(texts)) == 2
 
 
 async def test_reactions_outside_source_group_ignored(runtime, gateway, clock):

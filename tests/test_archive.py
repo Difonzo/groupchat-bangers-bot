@@ -7,7 +7,7 @@ from awards_bot.models import GatewayError, ReactionEvent
 from awards_bot.store import get_message, total_reactions
 from awards_bot.timeutil import ensure_utc
 
-from conftest import make_event, replace_settings
+from conftest import dash_lines, make_event, replace_settings
 
 UTC = timezone.utc
 
@@ -89,7 +89,7 @@ async def test_context_does_not_cross_topics_in_reply_chain(runtime, gateway, cl
     assert any("Contesto incompleto" in t for t in gateway.channel_texts())
 
 
-async def test_separator_closes_candidate_when_context_follows(runtime, gateway, clock):
+async def test_archive_block_is_delimited_by_two_separators(runtime, gateway, clock):
     base = ensure_utc(clock.now)
     await observe(runtime, 1, 70, date=base - timedelta(minutes=1))
     await observe(runtime, 2, 71, date=base)
@@ -99,14 +99,21 @@ async def test_separator_closes_candidate_when_context_follows(runtime, gateway,
     assert outcome.status == "archived"
     assert gateway.forwarded_ids() == [70, 71, 72]
     texts = gateway.channel_texts()
-    # Una linea prima del candidato e una dopo, perché segue un messaggio di contesto.
-    assert texts.count("-" * 32) == 2
+    # Una linea apre il blocco (cliccabile), una lo chiude; niente intestazione.
+    lines = dash_lines(texts)
+    assert len(lines) == 2
+    assert "Apri nel gruppo" in lines[0]
+    assert "https://t.me/c/1111111111/71" in lines[0]
+    assert lines[1] == "-" * 32
+    assert not any("Archivio messaggio" in t for t in texts)
     with runtime.db.read() as conn:
         import json as _json
 
         row = get_message(conn, group, 71)
         plan = _json.loads(row.archive_plan_json)
         assert plan.get("closing_marker_sent") is True
+        # Il riferimento all'archivio punta alla linea di apertura.
+        assert row.archive_header_id is not None
 
 
 async def test_telegram_forward_error_for_context_continues_marked_incomplete(
@@ -144,13 +151,12 @@ async def test_archive_retryable_failure_resumes_without_duplicate_header(
         row = get_message(conn, group, 81)
         assert row.archive_state == "pending"
         assert row.archive_header_id is not None
-    headers_before = len([t for t in gateway.channel_texts() if "Archivio messaggio" in t])
-    assert headers_before == 1
+    separators_before = len(dash_lines(gateway.channel_texts()))
+    assert separators_before == 1  # solo linea di apertura; inoltro contesto successivo
     assert gateway.forwarded_ids() == [80]
     outcomes = await runtime.archive.archive_pending()
     assert len(outcomes) == 1 and outcomes[0].status == "archived"
-    headers_after = len([t for t in gateway.channel_texts() if "Archivio messaggio" in t])
-    assert headers_after == 1
+    assert len(dash_lines(gateway.channel_texts())) == 2  # aggiunta linea di chiusura
     assert gateway.forwarded_ids() == [80, 81]
 
 
@@ -226,8 +232,11 @@ async def test_nomination_prestart_message_partial_context(runtime, gateway, clo
         assert row.date_utc == old_date.isoformat(timespec="seconds")
         assert row.archive_context_complete == 0
         assert row.archive_reason == "manual"
-    header = [t for t in gateway.channel_texts() if "Archivio messaggio" in t][0]
-    assert "Data: 05/11/2026" in header
+    texts = gateway.channel_texts()
+    assert any("Contesto incompleto" in t for t in texts)
+    assert len(dash_lines(texts)) == 2
+    assert any("Apri nel gruppo" in t and "https://t.me/c/1111111111/100/900" in t for t in texts)
+    assert not any("Archivio messaggio" in t for t in texts)
 
 
 async def test_nomination_retryable_leaves_no_hanging_notice(runtime, gateway, clock):

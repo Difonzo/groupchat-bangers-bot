@@ -1,9 +1,9 @@
-"""Archiviazione nel canale privato: intestazione, contesto e inoltri.
+"""Archiviazione nel canale privato: blocco delimitato da linee di separazione.
 
 Il contenuto dei messaggi non viene mai salvato: si usa esclusivamente
-forwardMessage di Telegram, in ordine cronologico, con un'intestazione
-sintetica e un marcatore per il candidato. I riferimenti ai post creati
-sono salvati per evitare duplicati e per collegare classifiche e torneo.
+forwardMessage di Telegram, in ordine cronologico. Ogni blocco archivio è
+racchiuso tra due linee di trattini; i riferimenti ai post creati sono salvati
+per evitare duplicati e per collegare classifiche e torneo.
 """
 
 from __future__ import annotations
@@ -21,19 +21,18 @@ from .db import Database
 from .gateway import Gateway
 from .models import GatewayError
 from .store import (
-    MessageRecord,
     get_message,
     pending_archive_messages,
     request_archive,
-    total_reactions,
     update_archive_fields,
     ensure_placeholder,
 )
-from .timeutil import format_local, to_iso, to_local
+from .links import message_link
+from .timeutil import to_iso
 
 logger = logging.getLogger(__name__)
 
-HEADER_MARKER = "-" * 32  # linea di separazione prima del messaggio candidato
+HEADER_MARKER = "-" * 32
 INCOMPLETE_NOTE = "⚠️ Contesto incompleto: alcuni messaggi non sono stati inoltrati."
 
 
@@ -42,18 +41,6 @@ class ArchiveOutcome:
     status: str  # archived | already | pending | failed | in_progress
     complete: bool | None = None
     archived_now: bool = False
-
-
-def _reason_label(reason: str, threshold: int) -> str:
-    if reason == "auto":
-        return f"soglia reaction raggiunta ({threshold})"
-    if reason == "manual":
-        return "nomina manuale"
-    if reason == "monthly":
-        return "selezione classifica mensile"
-    if reason == "tournament":
-        return "selezione torneo annuale"
-    return "archiviazione"
 
 
 class ArchiveService:
@@ -70,43 +57,11 @@ class ArchiveService:
         self.clock = clock
 
     # ------------------------------------------------------------------ utils
-    def _tz(self):
-        from zoneinfo import ZoneInfo
-
-        return ZoneInfo(self.settings.timezone)
-
-    def _build_header(self, header: dict) -> str:
-        tz = self._tz()
-        date_iso = header.get("date_iso")
-        date_text = "non disponibile"
-        if date_iso:
-            from .timeutil import from_iso
-
-            date_text = format_local(from_iso(date_iso), tz)
-        total = int(header.get("total_reactions", 0))
-        replies = int(header.get("reply_count", 0))
-        reason = str(header.get("reason", ""))
-        context_count = int(header.get("context_count", 0))
-        lines = [
-            "🗂 Archivio messaggio",
-            f"Data: {date_text} ({self.settings.timezone})",
-            f"Reaction: {total} · Risposte dirette: {replies}",
-            f"Motivo: {_reason_label(reason, self.settings.auto_forward_reactions)}",
-            f"Contesto: {context_count} messaggi in ordine cronologico",
-            "Candidato: il messaggio subito sotto la linea di separazione",
-        ]
-        return "\n".join(lines)
-
     def _record_header(self, chat_id: int, message_id: int, channel_msg_id: int) -> None:
+        """Registra il post di apertura del blocco (usato nei link all'archivio)."""
         with self.db.transaction() as conn:
             update_archive_fields(
                 conn, chat_id, message_id, archive_header_id=channel_msg_id
-            )
-
-    def _record_marker(self, chat_id: int, message_id: int, channel_msg_id: int) -> None:
-        with self.db.transaction() as conn:
-            update_archive_fields(
-                conn, chat_id, message_id, archive_marker_id=channel_msg_id
             )
 
     def _record_post(
@@ -286,16 +241,10 @@ class ArchiveService:
                         }
                         for item in context_plan.items
                     ],
-                    "header": {
-                        "date_iso": row.date_utc,
-                        "total_reactions": total_reactions(conn, chat_id, message_id),
-                        "reply_count": row.reply_count,
-                        "reason": row.archive_reason or "auto",
-                        "context_count": len(context_plan.items),
-                    },
                     "incomplete": bool(context_plan.incomplete),
                     "failed_items": [],
                     "note_sent": False,
+                    "closing_marker_sent": False,
                 }
                 update_archive_fields(
                     conn,
@@ -321,19 +270,33 @@ class ArchiveService:
 
         channel_id = self.settings.private_channel_id
         header_id = row.archive_header_id
-        marker_id = row.archive_marker_id
         posts = row.posts
         failed_items: set[int] = {int(x) for x in plan.get("failed_items", [])}
         incomplete = bool(plan.get("incomplete", False))
 
-        # 1. Intestazione
+        # 1. Linea di apertura cliccabile del blocco (registrata come riferimento archivio)
         if header_id is None:
+            items_for_link = plan.get("items", [])
+            candidate_orig_id = next(
+                (
+                    int(item["message_id"])
+                    for item in items_for_link
+                    if item.get("is_candidate")
+                ),
+                int(message_id),
+            )
+            target_link = message_link(
+                chat_id, candidate_orig_id, thread_id=row.topic_id
+            )
+            opening_text = (
+                f'<a href="{target_link}">{HEADER_MARKER} 🔗 Apri nel gruppo</a>'
+            )
             try:
                 header_id = await self.gateway.send_message(
-                    channel_id, self._build_header(plan["header"])
+                    channel_id, opening_text, parse_mode="HTML"
                 )
             except GatewayError as exc:
-                self._handle_gateway_error(chat_id, message_id, exc, stage="header")
+                self._handle_gateway_error(chat_id, message_id, exc, stage="separatore")
                 if exc.retryable:
                     return ArchiveOutcome(status="pending")
                 return ArchiveOutcome(status="failed")
@@ -341,88 +304,47 @@ class ArchiveService:
 
         # 2. Messaggi di contesto e candidato, in ordine cronologico
         items = plan.get("items", [])
-        for position, item in enumerate(items):
+        for item in items:
             orig_id = int(item["message_id"])
             is_candidate = bool(item.get("is_candidate"))
-
             if orig_id in posts or orig_id in failed_items:
-                # Il candidato potrebbe essere già stato inoltrato in un tentativo
-                # precedente: assicura comunque la chiusura se seguono altri messaggi.
-                pass
-            else:
-                if is_candidate and marker_id is None:
-                    try:
-                        marker_id = await self.gateway.send_message(
-                            channel_id, HEADER_MARKER
-                        )
-                    except GatewayError as exc:
-                        logger.warning(
-                            "Invio marcatore candidato fallito: codice=%s", exc.code
-                        )
-                        if exc.retryable:
-                            self._mark_retryable(chat_id, message_id, exc.code)
-                            return ArchiveOutcome(status="pending")
-                        self._mark_failed(chat_id, message_id, exc.code)
-                        return ArchiveOutcome(status="failed")
-                    self._record_marker(chat_id, message_id, marker_id)
+                continue
 
-                try:
-                    result = await self.gateway.forward_message(
-                        channel_id=channel_id,
-                        from_chat_id=chat_id,
-                        message_id=orig_id,
-                    )
-                except GatewayError as exc:
-                    logger.warning(
-                        "Inoltro non riuscito: messaggio=%s codice=%s",
-                        orig_id,
-                        exc.code,
-                    )
-                    if exc.retryable:
-                        self._mark_retryable(chat_id, message_id, exc.code)
-                        return ArchiveOutcome(status="pending")
-                    if is_candidate:
-                        self._mark_failed(chat_id, message_id, exc.code)
-                        return ArchiveOutcome(status="failed")
-                    failed_items.add(orig_id)
-                    incomplete = True
-                    plan["failed_items"] = sorted(failed_items)
-                    plan["incomplete"] = True
-                    self._save_plan(chat_id, message_id, plan)
-                    continue
-                posts[orig_id] = result.channel_message_id
-                self._record_post(
-                    chat_id,
-                    message_id,
+            try:
+                result = await self.gateway.forward_message(
+                    channel_id=channel_id,
+                    from_chat_id=chat_id,
+                    message_id=orig_id,
+                )
+            except GatewayError as exc:
+                logger.warning(
+                    "Inoltro non riuscito: messaggio=%s codice=%s",
                     orig_id,
-                    result.channel_message_id,
-                    is_candidate=is_candidate,
-                    original_date=result.original_date_utc,
+                    exc.code,
                 )
+                if exc.retryable:
+                    self._mark_retryable(chat_id, message_id, exc.code)
+                    return ArchiveOutcome(status="pending")
+                if is_candidate:
+                    self._mark_failed(chat_id, message_id, exc.code)
+                    return ArchiveOutcome(status="failed")
+                failed_items.add(orig_id)
+                incomplete = True
+                plan["failed_items"] = sorted(failed_items)
+                plan["incomplete"] = True
+                self._save_plan(chat_id, message_id, plan)
+                continue
+            posts[orig_id] = result.channel_message_id
+            self._record_post(
+                chat_id,
+                message_id,
+                orig_id,
+                result.channel_message_id,
+                is_candidate=is_candidate,
+                original_date=result.original_date_utc,
+            )
 
-            # Se dopo il candidato ci sono altri messaggi di contesto, una seconda
-            # linea di trattini chiude il blocco del candidato e lo separa da loro.
-            if is_candidate and orig_id in posts and not plan.get("closing_marker_sent"):
-                later_pending = any(
-                    int(later["message_id"]) not in posts
-                    and int(later["message_id"]) not in failed_items
-                    for later in items[position + 1 :]
-                )
-                if later_pending:
-                    try:
-                        await self.gateway.send_message(channel_id, HEADER_MARKER)
-                    except GatewayError as exc:
-                        logger.warning(
-                            "Invio separatore di chiusura fallito: codice=%s", exc.code
-                        )
-                        if exc.retryable:
-                            self._mark_retryable(chat_id, message_id, exc.code)
-                            return ArchiveOutcome(status="pending")
-                    else:
-                        plan["closing_marker_sent"] = True
-                        self._save_plan(chat_id, message_id, plan)
-
-        # 3. Nota di contesto incompleto
+        # 3. Nota di contesto incompleto (dentro il blocco, prima della chiusura)
         if incomplete and not plan.get("note_sent"):
             try:
                 await self.gateway.send_message(channel_id, INCOMPLETE_NOTE)
@@ -432,7 +354,22 @@ class ArchiveService:
             plan["incomplete"] = True
             self._save_plan(chat_id, message_id, plan)
 
-        # 4. Finalizzazione
+        # 4. Linea di chiusura del blocco (separatore verso l'archivio successivo)
+        if not plan.get("closing_marker_sent"):
+            try:
+                await self.gateway.send_message(channel_id, HEADER_MARKER)
+            except GatewayError as exc:
+                logger.warning(
+                    "Invio separatore di chiusura fallito: codice=%s", exc.code
+                )
+                if exc.retryable:
+                    self._mark_retryable(chat_id, message_id, exc.code)
+                    return ArchiveOutcome(status="pending")
+            else:
+                plan["closing_marker_sent"] = True
+                self._save_plan(chat_id, message_id, plan)
+
+        # 5. Finalizzazione
         final_iso = to_iso(self.clock())
         with self.db.transaction() as conn:
             row = get_message(conn, chat_id, message_id)
