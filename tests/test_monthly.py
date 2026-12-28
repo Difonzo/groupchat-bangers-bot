@@ -8,6 +8,8 @@ from awards_bot.models import GatewayError, PollEvent
 from awards_bot.polls import get_poll_by_poll_id
 from awards_bot.timeutil import from_iso, to_iso
 
+from conftest import make_event
+
 UTC = timezone.utc
 GROUP = -1001111111111
 CHANNEL = -1002222222222
@@ -268,3 +270,70 @@ async def test_monthly_not_backfilled_late_in_month(runtime, gateway, clock):
     with runtime.db.read() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM monthly_runs").fetchone()["n"] == 0
     assert gateway.channel_texts() == []
+
+
+async def test_risolvi_monthly_persistent_tie(runtime, gateway, clock):
+    now = datetime(2026, 11, 30, 23, 5, tzinfo=UTC)
+    clock.now = now
+    seed_message(runtime.db, message_id=1, date_iso="2026-11-10T12:00:00+00:00", reactions=7, archived=True, reason="auto", header_id=500)
+    seed_message(runtime.db, message_id=2, date_iso="2026-11-12T12:00:00+00:00", reactions=5, archived=True, reason="auto", header_id=501)
+    await runtime.monthly.tick(now)
+    gateway.set_poll_counts(gateway.poll_posts[0][2], [3, 3])
+    clock.now = now + timedelta(hours=25)
+    await runtime.monthly.tick(clock.now)
+    gateway.set_poll_counts(gateway.poll_posts[1][2], [2, 2])
+    clock.now = clock.now + timedelta(hours=13)
+    await runtime.monthly.tick(clock.now)
+    with runtime.db.read() as conn:
+        run = conn.execute("SELECT * FROM monthly_runs WHERE year = 2026 AND month = 11").fetchone()
+        assert run["status"] == "awaiting_admin"
+        assert run["error_code"] == "tiebreak_tie"
+    admin_msgs = gateway.sent_to(9001) + gateway.sent_to(9002)
+    assert any("/risolvi mensile 2026-11" in m.text for m in admin_msgs)
+
+    group = runtime.settings.source_group_id
+    # Non amministratore: rifiutato.
+    await runtime.processor.handle_message(
+        make_event(update_id=501, chat_id=group, message_id=900, date=clock.now, user_id=501, command_text="/risolvi mensile 2026-11 B")
+    )
+    assert "riservato" in gateway.sent_to(group)[-1].text
+
+    # Elenco parità in attesa.
+    await runtime.processor.handle_message(
+        make_event(update_id=502, chat_id=group, message_id=901, date=clock.now, user_id=9001, command_text="/risolvi")
+    )
+    list_text = gateway.sent_to(group)[-1].text
+    assert "Mensile 2026-11" in list_text
+    assert "/risolvi mensile 2026-11" in list_text
+
+    # Etichetta non valida: mostra i candidati.
+    await runtime.processor.handle_message(
+        make_event(update_id=503, chat_id=group, message_id=902, date=clock.now, user_id=9001, command_text="/risolvi mensile 2026-11 Z")
+    )
+    invalid_text = gateway.sent_to(group)[-1].text
+    assert "Etichetta non valida" in invalid_text
+    assert "A, B" in invalid_text
+
+    # Risoluzione valida (etichetta minuscola accettata).
+    await runtime.processor.handle_message(
+        make_event(update_id=504, chat_id=group, message_id=903, date=clock.now, user_id=9001, command_text="/risolvi mensile 2026-11 b")
+    )
+    assert "Parità mensile 2026-11 risolta: vince B" in gateway.sent_to(group)[-1].text
+    with runtime.db.read() as conn:
+        run = conn.execute("SELECT * FROM monthly_runs WHERE year = 2026 AND month = 11").fetchone()
+        assert run["status"] == "resolved"
+        assert run["winner_message_id"] == 2
+        assert run["error_code"] is None
+        results = json.loads(run["results_json"])
+        assert results[0]["label"] == "B" and results[0]["message_id"] == 2
+        assert results[1]["label"] == "A"
+    assert len(gateway.poll_posts) == 2
+    assert any("Messaggio del mese di novembre 2026" in t for t in gateway.channel_texts())
+
+    # Una seconda risoluzione non cambia il vincitore.
+    await runtime.processor.handle_message(
+        make_event(update_id=505, chat_id=group, message_id=904, date=clock.now, user_id=9001, command_text="/risolvi mensile 2026-11 A")
+    )
+    assert "non è in attesa" in gateway.sent_to(group)[-1].text
+    with runtime.db.read() as conn:
+        assert conn.execute("SELECT winner_message_id FROM monthly_runs WHERE year = 2026 AND month = 11").fetchone()["winner_message_id"] == 2

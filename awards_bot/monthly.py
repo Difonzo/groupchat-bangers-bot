@@ -680,6 +680,26 @@ class MonthlyService:
                     need_tiebreak = True
                     notify_text = None
                 else:
+                    # Conserva anche i candidati non arrivati allo spareggio per
+                    # l'eventuale successiva risoluzione amministrativa.
+                    try:
+                        initial = json.loads(run["results_json"] or "[]")
+                    except (ValueError, TypeError):
+                        initial = []
+                    tiebreak_labels = {str(r.get("label")) for r in results}
+                    others = [
+                        r
+                        for r in initial
+                        if isinstance(r, dict)
+                        and str(r.get("label")) not in tiebreak_labels
+                    ]
+                    others.sort(
+                        key=lambda r: (
+                            -int(r.get("voter_count", 0)),
+                            str(r.get("label")),
+                        )
+                    )
+                    combined_results = results + others
                     conn.execute(
                         """
                         UPDATE monthly_runs
@@ -687,12 +707,23 @@ class MonthlyService:
                             updated_at_utc = ?, error_code = 'tiebreak_tie'
                         WHERE id = ?
                         """,
-                        (json.dumps(results), to_iso(now), run_id),
+                        (json.dumps(combined_results), to_iso(now), run_id),
                     )
                     need_tiebreak = False
+                    tied_sorted = sorted(
+                        tied, key=lambda r: str(r.get("label"))
+                    )
+                    labels = ", ".join(
+                        str(r.get("label")) for r in tied_sorted
+                    )
+                    first_label = str(tied_sorted[0].get("label"))
+                    year = int(run["year"])
+                    month = int(run["month"])
                     notify_text = (
-                        f"Parità persistente nella votazione mensile {int(run['year'])}-{int(run['month']):02d}: "
-                        "nessun vincitore scelto. Serve intervento amministratore."
+                        f"Parità persistente nella votazione mensile {year:04d}-{month:02d} "
+                        f"(candidati: {labels}). Nessun vincitore scelto. "
+                        f"Usa: /risolvi mensile {year:04d}-{month:02d} <ETICHETTA> "
+                        f"(es. /risolvi mensile {year:04d}-{month:02d} {first_label})."
                     )
             else:
                 winner = tied[0]
@@ -740,6 +771,85 @@ class MonthlyService:
             await self.notify_admins(notify_text)
             return
         await self._announce_winner(run_id, now)
+
+    async def resolve_tie(
+        self, year: int, month: int, label: str, now: datetime
+    ) -> str:
+        """Risolve una parità persistente mensile scegliendo l'etichetta indicata."""
+        now = ensure_utc(now)
+        wanted = label.strip().upper()
+        with self.db.read() as conn:
+            run = conn.execute(
+                "SELECT * FROM monthly_runs WHERE year = ? AND month = ?",
+                (year, month),
+            ).fetchone()
+        if run is None:
+            return f"❌ Nessuna votazione mensile trovata per {year:04d}-{month:02d}."
+        if run["status"] != "awaiting_admin" or run["error_code"] != "tiebreak_tie":
+            return (
+                f"ℹ️ La votazione mensile {year:04d}-{month:02d} non è in attesa "
+                f"di una parità da risolvere (stato: {run['status']})."
+            )
+        try:
+            results = json.loads(run["results_json"] or "[]")
+        except (ValueError, TypeError):
+            results = []
+        if not isinstance(results, list) or not results:
+            return "❌ Dati dei candidati non disponibili: risoluzione manuale necessaria."
+        top = max(int(r.get("voter_count", 0)) for r in results if isinstance(r, dict))
+        tied = [
+            r
+            for r in results
+            if isinstance(r, dict) and int(r.get("voter_count", 0)) == top
+        ]
+        tied.sort(key=lambda r: str(r.get("label")))
+        labels = [str(r.get("label")) for r in tied]
+        if len(tied) < 2:
+            return (
+                f"ℹ️ La votazione mensile {year:04d}-{month:02d} non presenta "
+                "una parità in attesa."
+            )
+        if wanted not in labels:
+            return (
+                f"❌ Etichetta non valida. Candidati in parità: {', '.join(labels)}."
+            )
+        chosen = next(r for r in tied if str(r.get("label")) == wanted)
+        rest = [
+            r
+            for r in results
+            if isinstance(r, dict) and str(r.get("label")) != wanted
+        ]
+        rest.sort(
+            key=lambda r: (-int(r.get("voter_count", 0)), str(r.get("label")))
+        )
+        final_results = [chosen] + rest
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE monthly_runs
+                SET status = 'resolved', winner_chat_id = ?, winner_message_id = ?,
+                    results_json = ?, updated_at_utc = ?, finalized_at_utc = ?,
+                    error_code = NULL
+                WHERE id = ? AND status = 'awaiting_admin'
+                """,
+                (
+                    int(chosen["chat_id"]),
+                    int(chosen["message_id"]),
+                    json.dumps(final_results),
+                    to_iso(now),
+                    to_iso(now),
+                    int(run["id"]),
+                ),
+            )
+            if cur.rowcount != 1:
+                return (
+                    f"ℹ️ La votazione mensile {year:04d}-{month:02d} è già stata risolta."
+                )
+        await self._announce_winner(int(run["id"]), now)
+        return (
+            f"✅ Parità mensile {year:04d}-{month:02d} risolta: vince {wanted}. "
+            "Vincitore annunciato nel canale."
+        )
 
     async def _announce_winner(self, run_id: int, now: datetime) -> None:
         run = self._get_run(run_id)

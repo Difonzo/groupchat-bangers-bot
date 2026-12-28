@@ -36,6 +36,7 @@ class CleanupReport:
     polls_deleted: int = 0
     monthly_runs_deleted: int = 0
     tournaments_deleted: int = 0
+    manual_polls_deleted: int = 0
 
 
 class RetentionService:
@@ -80,6 +81,25 @@ class RetentionService:
         for poll in polls:
             try:
                 options = json.loads(poll["options_json"] or "[]")
+            except (ValueError, TypeError):
+                options = []
+            if isinstance(options, list):
+                for item in options:
+                    if isinstance(item, dict) and "chat_id" in item and "message_id" in item:
+                        try:
+                            protected.add((int(item["chat_id"]), int(item["message_id"])))
+                        except (TypeError, ValueError):
+                            pass
+        # Candidati di sondaggi manuali non conclusi (inclusi quelli in attesa admin).
+        manuals = conn.execute(
+            """
+            SELECT options_json FROM manual_polls
+            WHERE status NOT IN ('resolved', 'failed')
+            """
+        ).fetchall()
+        for manual in manuals:
+            try:
+                options = json.loads(manual["options_json"] or "[]")
             except (ValueError, TypeError):
                 options = []
             if isinstance(options, list):
@@ -176,14 +196,25 @@ class RetentionService:
             )
             tournaments_deleted = cur.rowcount
 
+            cur = conn.execute(
+                """
+                DELETE FROM manual_polls
+                WHERE status IN ('resolved', 'failed')
+                  AND COALESCE(finalized_at_utc, updated_at_utc) < ?
+                """,
+                (cutoff_iso,),
+            )
+            manual_polls_deleted = cur.rowcount
+
         logger.info(
-            "Pulizia retention completata: messaggi=%s update=%s promemoria=%s sondaggi=%s run=%s tornei=%s",
+            "Pulizia retention completata: messaggi=%s update=%s promemoria=%s sondaggi=%s run=%s tornei=%s manuali=%s",
             messages_deleted,
             processed_deleted,
             reminders_deleted,
             polls_deleted,
             runs_deleted,
             tournaments_deleted,
+            manual_polls_deleted,
         )
         return CleanupReport(
             messages_deleted=messages_deleted,
@@ -192,4 +223,5 @@ class RetentionService:
             polls_deleted=polls_deleted,
             monthly_runs_deleted=runs_deleted,
             tournaments_deleted=tournaments_deleted,
+            manual_polls_deleted=manual_polls_deleted,
         )

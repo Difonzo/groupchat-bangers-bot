@@ -11,6 +11,7 @@ from .archive import ArchiveService
 from .config import Settings
 from .db import Database
 from .gateway import Gateway
+from .manual_polls import ManualPollService
 from .models import GatewayError
 from .monthly import MonthlyService
 from .processor import UpdateProcessor
@@ -67,9 +68,20 @@ class BotRuntime:
         self.tournament = TournamentService(
             settings, db, gateway, self.archive, clock, self.notify_admins
         )
+        self.manual_polls = ManualPollService(
+            settings, db, gateway, clock, self.notify_admins
+        )
         self.retention = RetentionService(settings, db)
         self.processor = UpdateProcessor(
-            settings, db, gateway, self.archive, self.reminders, clock
+            settings,
+            db,
+            gateway,
+            self.archive,
+            self.reminders,
+            clock,
+            monthly=self.monthly,
+            tournament=self.tournament,
+            manual_polls=self.manual_polls,
         )
         self._tick_lock = asyncio.Lock()
         self._last_cleanup: datetime | None = None
@@ -81,6 +93,7 @@ class BotRuntime:
             steps = (
                 ("promemoria", self.reminders.send_due(now)),
                 ("archivio", self.archive.archive_pending(20)),
+                ("sondaggi_manuali", self.manual_polls.tick(now)),
                 ("mensile", self.monthly.tick(now)),
                 ("torneo", self.tournament.tick(now)),
             )

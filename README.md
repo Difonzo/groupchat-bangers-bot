@@ -23,9 +23,10 @@ negli esempi. Tutti i test usano dati sintetici e un gateway Telegram finto.
 | Classifica mensile | Calcolata sul mese di calendario in `Europe/Rome`; ordinamento reaction ↓, risposte dirette ↓, data e `message_id` come spareggio deterministico. |
 | Shortlist | Dimensione configurabile (default 10, massimo 10 opzioni sondaggio). Se gli archiviati non bastano, completa con i non archiviati: prima 4 reaction, poi 3, 2, 1. Zero reaction esclusi salvo nomina manuale. |
 | Votazione mensile | Sondaggio nativo Telegram anonimo, scelta singola, revoto consentito; durata configurabile (default 24h). Spareggio anonimo in caso di parità; parità persistente → nessun vincitore automatico e avviso agli amministratori. |
+| Sondaggio manuale | `/sondaggio [N] [durata]` (admin): prende gli ultimi N messaggi archiviati (default 5, max 10), pubblica elenco con link e sondaggio anonimo nel canale; alla scadenza salva conteggi aggregati e vincitore, con eventuale spareggio. |
 | Torneo annuale | A fine anno (dopo l'ultima votazione mensile di dicembre) tabellone a eliminazione fra i vincitori mensili e finalisti aggiuntivi configurabili; sfide testa a testa con sondaggio anonimo; turni in parallelo; spareggi; campione. |
 | Promemoria | `/ricorda <durata> <testo>` (m=minuti, h=ore, g/d=giorni, durate composte), `/promemoria`, `/annulla <id>`. Testo cifrato nel DB con Fernet e cancellato subito dopo invio/annullamento. |
-| Amministrazione | `/stato`, `/votazioni` riservati agli ID in `ADMIN_USER_IDS`. Notifiche di intervento richiesto via messaggio privato agli amministratori configurati (fallback nel canale privato). |
+| Amministrazione | `/stato`, `/votazioni`, `/risolvi` riservati agli ID in `ADMIN_USER_IDS`. `/risolvi` mostra le parità in attesa e risolve manualmente le parità persistenti mensili e del torneo. Notifiche di intervento richiesto via messaggio privato agli amministratori configurati (fallback nel canale privato). |
 | Privacy e retention | Nessun testo/media dei messaggi del gruppo nel DB; pulizia automatica dei metadati oltre `METADATA_RETENTION_MONTHS` preservando candidati di votazioni/tornei aperti. |
 
 ---
@@ -46,6 +47,7 @@ negli esempi. Tutti i test usano dati sintetici e un gateway Telegram finto.
 │   ├── archive.py         # intestazione, marcatore, inoltri, note contesto incompleto
 │   ├── ranking.py         # ordinamento classifica e fallback shortlist
 │   ├── monthly.py         # job mensile, sondaggio, spareggio, vincitore
+│   ├── manual_polls.py    # sondaggio manuale admin sugli ultimi archiviati
 │   ├── tournament.py      # torneo annuale, tabellone, turni, spareggi
 │   ├── polls.py           # persistenza sondaggi e conteggi aggregati
 │   ├── reminders.py       # parsing durate, cifratura, invio singolo promemoria
@@ -139,6 +141,11 @@ Limiti da conoscere e accettare:
 10. **Limiti di dimensione**: intestazioni, domande e opzioni dei sondaggi
     sono generate con etichette brevi e date; i testi dei promemoria sono
     limitati a 3000 caratteri.
+11. **Sondaggio manuale**: anche `/sondaggio` non legge la cronologia del
+    canale (impossibile con la Bot API): sceglie gli ultimi N messaggi
+    **archiviati** di cui il bot ha metadati e riferimenti ai post, ordinati
+    per data di archiviazione nel canale (poi data messaggio e `message_id`
+    decrescenti). Non include post arbitrari pubblicati manualmente nel canale.
 
 ---
 
@@ -176,7 +183,8 @@ Limiti da conoscere e accettare:
 | `processed_updates` | `update_id` e timestamp di elaborazione | 7 giorni |
 | `reminders` | `chat_id`, `topic_id`, HMAC del creatore, testo cifrato Fernet, scadenza UTC, stato; **nessun ID Telegram del creatore** | testo cancellato subito dopo invio/annullamento/scadenza; riga di metadati fino a 13 mesi dalla conclusione |
 | `monthly_runs` | anno/mese, stato, shortlist (ID, date, conteggi), ID post/sondaggi, risultati aggregati, vincitore | 13 mesi, salvo torneo dell'anno ancora in corso |
-| `polls` | `poll_id`, `message_id`, tipo, domanda, opzioni/etichette, conteggi aggregati, totali | 13 mesi dalla chiusura |
+| `polls` | `poll_id`, `message_id`, tipo (`monthly`, `tournament`, `manual`, relativi spareggi), domanda, opzioni/etichette, conteggi aggregati, totali | 13 mesi dalla chiusura |
+| `manual_polls` | stato, domanda, durata, candidati (ID, date, conteggi, riferimenti archivio), ID post elenco/sondaggio/spareggio/risultato, conteggi aggregati e vincitore | 13 mesi dalla conclusione (sondaggi non conclusi preservati) |
 | `tournaments`, `tournament_participants`, `tournament_rounds`, `tournament_matches` | anno, stato, seed, coppie, ID sondaggi, conteggi aggregati, vincitori, campione | 13 mesi dalla conclusione (tornei aperti preservati) |
 
 ### Dati mai salvati
@@ -487,6 +495,8 @@ invio massivo.
 |---|---|
 | `/stato` | Stato sintetico: messaggi osservati/archiviati/in attesa/falliti, sondaggi aperti, procedure mensili in corso, promemoria in attesa, tornei recenti, ora locale. Funziona in gruppo o in chat privata con il bot. |
 | `/votazioni` | Elenco dei sondaggi aperti con scadenza e conteggi aggregati per etichetta, più gli ultimi chiusi. |
+| `/risolvi` | Senza argomenti elenca le parità persistenti in attesa con i candidati e il comando pronto. Per risolvere: `/risolvi mensile <AAAA-MM> <ETICHETTA>` (es. `/risolvi mensile 2026-11 B`), `/risolvi torneo <AAAA> <TURNO> <SFIDA> <ETICHETTA>` (es. `/risolvi torneo 2026 2 1 A`) oppure `/risolvi sondaggio <ID> <ETICHETTA>` (es. `/risolvi sondaggio 1 B`). Funziona in gruppo o in chat privata con il bot. |
+| `/sondaggio [N] [durata]` | Avvia un sondaggio manuale nel canale prendendo gli ultimi N messaggi archiviati (default 5, tra 2 e 10). Esempi: `/sondaggio`, `/sondaggio 8`, `/sondaggio 8 24h`, `/sondaggio 5 2h30m`. Durata predefinita: `MONTHLY_VOTE_DURATION_HOURS` (24h). Unità durata: `m`, `h`, `g`/`d`; limiti minimo/massimo pari a `REMINDER_MIN_MINUTES`/`REMINDER_MAX_DAYS`. Funziona in gruppo o in chat privata con il bot. |
 
 Le notifiche che richiedono intervento umano (parità persistente, errori di
 creazione/chiusura sondaggio, candidati non archiviabili) vengono inviate in
@@ -542,7 +552,9 @@ scrivere in privato a un utente solo se questi ha avviato il bot.
 - Parità al primo posto → spareggio anonimo tra i pari merito con durata
   `TIEBREAK_VOTE_HOURS`. Se anche lo spareggio è in parità, il processo si
   ferma (`awaiting_admin`), nessun vincitore viene scelto e gli amministratori
-  vengono avvisati.
+  vengono avvisati con il comando pronto: `/risolvi mensile <AAAA-MM> <ETICHETTA>`
+  registra il vincitore scelto, riordina i risultati e pubblica l'annuncio nel
+  canale.
 - Il job di fine mese è idempotente: un riavvio non duplica classifica,
   finalisti, sondaggi o annuncio del vincitore. Per evitare classifiche vuote
   al primo avvio, il job del mese precedente viene creato automaticamente solo
@@ -579,8 +591,38 @@ scrivere in privato a un utente solo se questi ha avviato il bot.
   scelta singola con due opzioni `A · gg/mm` e `B · gg/mm`.
 - Parità → spareggio anonimo tra i due con durata `TIEBREAK_VOTE_HOURS`; se
   persiste, la sfida e il torneo passano in `awaiting_admin` con avviso agli
-  amministratori, senza vincitore casuale e senza turni successivi. Alla fine
-  il canale annuncia il campione.
+  amministratori, senza vincitore casuale e senza turni successivi. Un
+  amministratore risolve con `/risolvi torneo <AAAA> <TURNO> <SFIDA> <ETICHETTA>`;
+  quando non restano altre sfide in attesa il torneo riparte automaticamente
+  (turno successivo o proclamazione del campione). Alla fine il canale
+  annuncia il campione.
+
+### 10.4 Sondaggio manuale
+
+- Comando admin: `/sondaggio [N] [durata]`; `N` è il numero di candidati
+  (default 5, validato tra 2 e 10, limite opzioni Telegram). Se `N` è omesso
+  si usano 5 candidati; se la durata è omessa si usa
+  `MONTHLY_VOTE_DURATION_HOURS` (default 24h).
+- Candidati: gli ultimi `N` messaggi **archiviati** nel canale (ordinati per
+  data di archiviazione ↓, data messaggio ↓, `message_id` ↓). Non vengono
+  letti post arbitrari del canale perché la Bot API non espone la cronologia.
+  Servono almeno 2 messaggi archiviati, altrimenti il comando risponde con un
+  errore e non crea nulla.
+- Nel canale viene pubblicato prima un elenco numerato con etichette `A`, `B`,
+  …, data locale, reaction, risposte dirette e link al post di archivio; poi
+  il sondaggio nativo anonimo a scelta singola con opzioni `A · gg/mm`, ecc.
+  (revoto consentito).
+- Alla scadenza il bot chiude il sondaggio con `stopPoll`, salva in
+  `manual_polls` e `polls` solo ID sondaggio, candidati associati, conteggi
+  aggregati, totali e vincitore, e annuncia il vincitore nel canale (con link
+  all'archivio). In caso di parità crea uno spareggio anonimo tra i pari
+  merito con durata `TIEBREAK_VOTE_HOURS`; se persiste, il sondaggio passa in
+  `awaiting_admin` e gli amministratori vengono avvisati con il comando
+  `/risolvi sondaggio <ID> <ETICHETTA>`.
+- Un riavvio non duplica elenco, sondaggio, spareggio o annuncio: gli stati
+  `creating_poll`/`creating_tiebreak` senza ID dopo un riavvio non vengono
+  reinviati e richiedono verifica manuale, come per gli altri sondaggi.
+- `/votazioni` elenca anche i sondaggi manuali aperti/chiusi con i conteggi.
 
 ---
 
@@ -593,7 +635,7 @@ e dati sintetici. Esecuzione:
 pytest -q
 ```
 
-Copertura prevista (104 test):
+Copertura prevista (114 test):
 
 - configurazione mancante/invalida e segreti assenti dai messaggi d'errore;
 - cifratura/chiave errata, HMAC, filtro redazione log e logger PTB;
@@ -614,11 +656,17 @@ Copertura prevista (104 test):
   zero reaction, nomina manuale, shortlist troncata;
 - job mensile: creazione classifica, archiviazione fallback, sondaggio,
   idempotenza, chiusura con vincitore, riavvio, meno di 2 candidati, nessun
-  candidato, spareggio, parità persistente, retry errore temporaneo;
+  candidato, spareggio, parità persistente, retry errore temporaneo,
+  risoluzione admin con `/risolvi mensile`;
 - torneo: 16 partecipanti (12 vincitori + 4 secondi), tabellone a 4 turni,
   sfide parallele, avanzamento solo a turno concluso, riavvio senza duplicati,
   tabellone ridotto con bye, meno di 2 candidati, deduplicazione candidati,
-  spareggio e parità persistente, campione, `top_ranked`;
+  spareggio e parità persistente, campione, `top_ranked`, risoluzione admin
+  con `/risolvi torneo` (anche con più sfide in attesa nello stesso turno);
+- sondaggio manuale: selezione ultimi N archiviati, etichette/date/link,
+  durata personalizzata e validazione, salvataggio esito e vincitore dopo
+  riavvio, spareggio con vincitore, parità persistente con `/risolvi
+  sondaggio`, retry errore temporaneo senza duplicare l'elenco;
 - retention: vecchi metadati eliminati, candidati di tornei/run aperti
   preservati, `processed_updates`, promemoria e tornei conclusi puliti;
 - privacy: nessun testo segreto né ID utente nel dump del DB e nei log;
@@ -643,10 +691,14 @@ Copertura prevista (104 test):
    una volta). Resta un caso teorico di duplicato se il processo muore
    esattamente dopo che Telegram ha accettato la richiesta ma prima della
    registrazione in SQLite: non eliminabile con la Bot API ufficiale.
-3. **Parità persistenti**: il bot si ferma e avvisa gli amministratori, ma non
-   esiste un comando per scegliere manualmente il vincitore né per far
-   ripartire il processo. Serve decidere se aggiungere un comando admin (es.
-   `/risolvi`) o gestire il caso manualmente sul database.
+3. **Parità persistenti**: risolte dagli amministratori configurati con
+   `/risolvi`. Il comando agisce solo sugli stati di parità persistente
+   (`tiebreak_tie`): per un mese registra il vincitore scelto e pubblica
+   l'annuncio; per una sfida del torneo completa la sfida e fa ripartire il
+   torneo solo quando non restano altre sfide in attesa; per un sondaggio
+   manuale registra il vincitore e pubblica l'annuncio. Gli altri casi
+   `awaiting_admin` (es. creazione sondaggio interrotta da un riavvio o errore
+   di chiusura) restano da verificare manualmente sul database.
 4. **Torneo: schede con link**: per rispettare "non ripubblicare messaggi già
    archiviati", ogni sfida mostra i candidati con i metadati e i link ai post
    di archivio già presenti nel canale, senza reinoltrare i messaggi. Se

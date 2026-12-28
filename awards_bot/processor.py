@@ -7,7 +7,9 @@ oltre l'adattatore e i testi sono usati solo in memoria per i comandi.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -18,6 +20,13 @@ from .archive import ArchiveService
 from .config import Settings
 from .db import Database
 from .gateway import Gateway
+from .manual_polls import (
+    MANUAL_POLL_DEFAULT_CANDIDATES,
+    MANUAL_POLL_MAX_CANDIDATES,
+    MANUAL_POLL_MIN_CANDIDATES,
+    ManualPollService,
+)
+from .monthly import MonthlyService
 from .models import (
     GatewayError,
     MessageEvent,
@@ -28,6 +37,7 @@ from .models import (
 )
 from .polls import (
     get_counts,
+    get_options,
     get_poll_by_poll_id,
     get_poll,
     list_open_polls,
@@ -46,18 +56,19 @@ from .store import (
     upsert_observed_message,
 )
 from .timeutil import ensure_utc, format_local, from_iso, to_iso
+from .tournament import TournamentService
 
 logger = logging.getLogger(__name__)
 
-ADMIN_PRIVATE_COMMANDS = ("stato", "votazioni", "aiuto")
-ADMIN_GROUP_COMMANDS = ("stato", "votazioni")
+ADMIN_PRIVATE_COMMANDS = ("stato", "votazioni", "aiuto", "risolvi", "sondaggio")
+ADMIN_GROUP_COMMANDS = ("stato", "votazioni", "risolvi", "sondaggio")
 HELP_TEXT = (
     "Comandi disponibili:\n"
     "/nomina (rispondendo a un messaggio) — archivia il messaggio nel canale privato\n"
     "/ricorda <durata> <testo> — es. 24h, 2h30m, 3g 4h (m=minuti, h=ore, g/d=giorni)\n"
     "/promemoria — elenca i tuoi promemoria attivi\n"
     "/annulla <id> — annulla un tuo promemoria\n"
-    "Amministratori: /stato, /votazioni\n"
+    "Amministratori: /stato, /votazioni, /risolvi, /sondaggio\n"
     "Nota: /ricorda e il suo testo sono visibili nel gruppo come qualsiasi altro messaggio. "
     "Il bot osserva i messaggi del gruppo mentre è attivo; quelli selezionati, con il "
     "contesto, sono inoltrati nel canale privato."
@@ -92,6 +103,9 @@ class UpdateProcessor:
         archive: ArchiveService,
         reminders: ReminderService,
         clock: Callable[[], datetime],
+        monthly: MonthlyService | None = None,
+        tournament: TournamentService | None = None,
+        manual_polls: ManualPollService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -99,6 +113,9 @@ class UpdateProcessor:
         self.archive = archive
         self.reminders = reminders
         self.clock = clock
+        self.monthly = monthly
+        self.tournament = tournament
+        self.manual_polls = manual_polls
         self.tz = ZoneInfo(settings.timezone)
 
     # =================================================================== messages
@@ -218,6 +235,8 @@ class UpdateProcessor:
                         "stato",
                         "votazioni",
                         "aiuto",
+                        "risolvi",
+                        "sondaggio",
                     ):
                         deferred_commands.append((cmd, args, event))
             else:
@@ -309,6 +328,30 @@ class UpdateProcessor:
             await self._send(chat_id, text, topic_id)
             return
 
+        if cmd == "risolvi":
+            if not is_config_admin:
+                await self._send(
+                    chat_id,
+                    "Comando riservato agli amministratori configurati.",
+                    topic_id,
+                )
+                return
+            text = await self._handle_risolvi(args, now)
+            await self._send(chat_id, text, topic_id)
+            return
+
+        if cmd == "sondaggio":
+            if not is_config_admin:
+                await self._send(
+                    chat_id,
+                    "Comando riservato agli amministratori configurati.",
+                    topic_id,
+                )
+                return
+            text = await self._handle_sondaggio(args, now)
+            await self._send(chat_id, text, topic_id)
+            return
+
         if cmd == "promemoria":
             views = self.reminders.list_for_owner(chat_id, user_id)
             if not views:
@@ -365,6 +408,217 @@ class UpdateProcessor:
                     chat_id, f"Il promemoria #{reminder_id} non è più attivo.", topic_id
                 )
             return
+
+    # ------------------------------------------------------------------ risolvi
+    @staticmethod
+    def _tied_labels(results: list[dict]) -> list[str]:
+        if not results:
+            return []
+        try:
+            top = max(int(r.get("voter_count", 0)) for r in results)
+        except (TypeError, ValueError):
+            return []
+        labels = [
+            str(r.get("label"))
+            for r in results
+            if int(r.get("voter_count", 0) or 0) == top
+        ]
+        return sorted(labels)
+
+    def _build_ties_text(self) -> str:
+        lines: list[str] = []
+        with self.db.read() as conn:
+            monthly_rows = conn.execute(
+                """
+                SELECT * FROM monthly_runs
+                WHERE status = 'awaiting_admin' AND error_code = 'tiebreak_tie'
+                ORDER BY year, month
+                """
+            ).fetchall()
+            for run in monthly_rows:
+                try:
+                    results = json.loads(run["results_json"] or "[]")
+                except (ValueError, TypeError):
+                    results = []
+                if not isinstance(results, list):
+                    results = []
+                labels = self._tied_labels(
+                    [r for r in results if isinstance(r, dict)]
+                )
+                year = int(run["year"])
+                month = int(run["month"])
+                lines.append(
+                    f"- Mensile {year:04d}-{month:02d}: candidati {', '.join(labels) or '?'} "
+                    f"→ /risolvi mensile {year:04d}-{month:02d} <ETICHETTA>"
+                )
+
+            match_rows = conn.execute(
+                """
+                SELECT m.*, t.year AS tournament_year, r.name AS round_name
+                FROM tournament_matches m
+                JOIN tournaments t ON t.id = m.tournament_id
+                JOIN tournament_rounds r
+                  ON r.tournament_id = m.tournament_id AND r.round_no = m.round_no
+                WHERE m.status = 'awaiting_admin' AND m.error_code = 'tiebreak_tie'
+                ORDER BY t.year, m.round_no, m.slot
+                """
+            ).fetchall()
+            for match in match_rows:
+                tb_poll = get_poll_by_poll_id(
+                    conn, str(match["tiebreak_poll_id"] or "")
+                )
+                results: list[dict] = []
+                if tb_poll is not None:
+                    options = get_options(tb_poll)
+                    counts = get_counts(tb_poll)
+                    for idx, meta in enumerate(options):
+                        item = dict(meta)
+                        item["voter_count"] = (
+                            int(counts[idx]["voter_count"])
+                            if idx < len(counts)
+                            else 0
+                        )
+                        results.append(item)
+                if not results:
+                    try:
+                        parsed = json.loads(match["results_json"] or "[]")
+                    except (ValueError, TypeError):
+                        parsed = []
+                    if isinstance(parsed, list):
+                        results = [r for r in parsed if isinstance(r, dict)]
+                labels = self._tied_labels(results)
+                year = int(match["tournament_year"])
+                round_no = int(match["round_no"])
+                slot = int(match["slot"])
+                lines.append(
+                    f"- Torneo {year}, turno {round_no} ({match['round_name']}), "
+                    f"sfida {slot}: candidati {', '.join(labels) or '?'} "
+                    f"→ /risolvi torneo {year} {round_no} {slot} <ETICHETTA>"
+                )
+
+            manual_rows = conn.execute(
+                """
+                SELECT * FROM manual_polls
+                WHERE status = 'awaiting_admin' AND error_code = 'tiebreak_tie'
+                ORDER BY id
+                """
+            ).fetchall()
+            for manual in manual_rows:
+                try:
+                    results = json.loads(manual["results_json"] or "[]")
+                except (ValueError, TypeError):
+                    results = []
+                if not isinstance(results, list):
+                    results = []
+                labels = self._tied_labels(
+                    [r for r in results if isinstance(r, dict)]
+                )
+                manual_id = int(manual["id"])
+                lines.append(
+                    f"- Sondaggio manuale #{manual_id}: candidati "
+                    f"{', '.join(labels) or '?'} "
+                    f"→ /risolvi sondaggio {manual_id} <ETICHETTA>"
+                )
+        if not lines:
+            return "✅ Nessuna parità in attesa di amministratore."
+        return "⚖️ Parità in attesa:\n" + "\n".join(lines)
+
+    async def _handle_sondaggio(self, args: str, now: datetime) -> str:
+        if self.manual_polls is None:
+            return "❌ Servizio sondaggi manuali non disponibile."
+        usage = (
+            "Uso: /sondaggio [N] [durata] — es. /sondaggio, /sondaggio 8, "
+            "/sondaggio 8 24h (N tra 2 e 10; unità durata: m, h, g/d)."
+        )
+        tokens = args.split()
+        if len(tokens) > 2:
+            return usage
+        count = MANUAL_POLL_DEFAULT_CANDIDATES
+        duration = timedelta(hours=self.settings.monthly_vote_duration_hours)
+        duration_token: str | None = None
+        if tokens:
+            first = tokens[0]
+            if re.fullmatch(r"-?\d+", first):
+                count = int(first, 10)
+                if len(tokens) == 2:
+                    duration_token = tokens[1]
+            elif len(tokens) == 1:
+                duration_token = first
+            else:
+                return usage
+        if not (MANUAL_POLL_MIN_CANDIDATES <= count <= MANUAL_POLL_MAX_CANDIDATES):
+            return (
+                "❌ Numero di candidati non valido: usa un intero tra "
+                f"{MANUAL_POLL_MIN_CANDIDATES} e {MANUAL_POLL_MAX_CANDIDATES}."
+            )
+        if duration_token is not None:
+            try:
+                duration, _ = parse_duration(
+                    f"{duration_token} x",
+                    min_minutes=self.settings.reminder_min_minutes,
+                    max_days=self.settings.reminder_max_days,
+                )
+            except ReminderParseError as exc:
+                return f"❌ {exc}"
+        return await self.manual_polls.start(count, duration, now)
+
+    async def _handle_risolvi(self, args: str, now: datetime) -> str:
+        if self.monthly is None or self.tournament is None:
+            return "❌ Servizio di risoluzione non disponibile."
+        tokens = args.split()
+        usage = (
+            "Uso: /risolvi per elencare le parità in attesa;\n"
+            "/risolvi mensile <AAAA-MM> <ETICHETTA> (es. /risolvi mensile 2026-11 B);\n"
+            "/risolvi torneo <AAAA> <TURNO> <SFIDA> <ETICHETTA> "
+            "(es. /risolvi torneo 2026 2 1 A);\n"
+            "/risolvi sondaggio <ID> <ETICHETTA> (es. /risolvi sondaggio 1 B)."
+        )
+        if not tokens:
+            return self._build_ties_text()
+        kind = tokens[0].lower()
+        if kind == "mensile":
+            if len(tokens) != 3:
+                return usage
+            parts = tokens[1].split("-")
+            if len(parts) != 2:
+                return usage
+            try:
+                year = int(parts[0], 10)
+                month = int(parts[1], 10)
+            except ValueError:
+                return usage
+            if not (1 <= month <= 12):
+                return "❌ Mese non valido. Formato: AAAA-MM (es. 2026-11)."
+            return await self.monthly.resolve_tie(year, month, tokens[2], now)
+        if kind == "torneo":
+            if len(tokens) != 5:
+                return usage
+            try:
+                year = int(tokens[1], 10)
+                round_no = int(tokens[2], 10)
+                slot = int(tokens[3], 10)
+            except ValueError:
+                return usage
+            if round_no < 1 or slot < 1:
+                return usage
+            return await self.tournament.resolve_tie(
+                year, round_no, slot, tokens[4], now
+            )
+        if kind == "sondaggio":
+            if self.manual_polls is None:
+                return "❌ Servizio sondaggi manuali non disponibile."
+            if len(tokens) != 3:
+                return usage
+            try:
+                manual_id = int(tokens[1], 10)
+            except ValueError:
+                return usage
+            if manual_id < 1:
+                return usage
+            return await self.manual_polls.resolve_tie(
+                manual_id, tokens[2], now
+            )
+        return usage
 
     async def _send(self, chat_id: int, text: str, topic_id: int | None = None) -> None:
         try:
@@ -507,6 +761,8 @@ class UpdateProcessor:
             "monthly_tiebreak": "Spareggio mensile",
             "tournament": "Torneo",
             "tournament_tiebreak": "Spareggio torneo",
+            "manual": "Sondaggio manuale",
+            "manual_tiebreak": "Spareggio sondaggio manuale",
         }
         with self.db.read() as conn:
             open_rows = list_open_polls(conn)

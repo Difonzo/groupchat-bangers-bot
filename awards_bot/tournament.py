@@ -943,13 +943,35 @@ class TournamentService:
         if match["status"] != "tiebreak_open":
             return
         if len(tied) > 1:
+            with self.db.read() as conn:
+                tournament_row = conn.execute(
+                    "SELECT year FROM tournaments WHERE id = ?", (tournament_id,)
+                ).fetchone()
+                round_row = conn.execute(
+                    "SELECT name FROM tournament_rounds WHERE tournament_id = ? AND round_no = ?",
+                    (tournament_id, round_no),
+                ).fetchone()
+            year = int(tournament_row["year"]) if tournament_row is not None else 0
+            round_name = (
+                str(round_row["name"]) if round_row is not None else f"turno {round_no}"
+            )
+            slot = int(match["slot"])
+            tied_sorted = sorted(tied, key=lambda r: str(r.get("label")))
+            labels = ", ".join(str(r.get("label")) for r in tied_sorted)
+            first_label = str(tied_sorted[0].get("label"))
             await self._set_awaiting_admin(
                 tournament_id,
                 round_no,
                 match_id,
                 "tiebreak_tie",
                 now,
-                "Torneo: parità persistente in uno spareggio. Serve intervento amministratore.",
+                (
+                    f"Torneo {year}: parità persistente nello spareggio "
+                    f"({round_name}, sfida {slot}; candidati: {labels}). "
+                    f"Nessun vincitore scelto. Usa: /risolvi torneo {year} "
+                    f"{round_no} {slot} <ETICHETTA> "
+                    f"(es. /risolvi torneo {year} {round_no} {slot} {first_label})."
+                ),
             )
             return
         self._update_match(
@@ -1162,6 +1184,150 @@ class TournamentService:
                 await self._announce_champion(tournament_id, now)
             return False
         return next_round_created
+
+    async def resolve_tie(
+        self,
+        year: int,
+        round_no: int,
+        slot: int,
+        label: str,
+        now: datetime,
+    ) -> str:
+        """Risolve una parità persistente del torneo e fa ripartire il processo."""
+        now = ensure_utc(now)
+        wanted = label.strip().upper()
+        with self.db.read() as conn:
+            tournament = conn.execute(
+                "SELECT * FROM tournaments WHERE year = ?", (year,)
+            ).fetchone()
+            if tournament is None:
+                return f"❌ Nessun torneo trovato per l'anno {year}."
+            tournament_id = int(tournament["id"])
+            rnd = conn.execute(
+                "SELECT * FROM tournament_rounds WHERE tournament_id = ? AND round_no = ?",
+                (tournament_id, round_no),
+            ).fetchone()
+            match = conn.execute(
+                """
+                SELECT * FROM tournament_matches
+                WHERE tournament_id = ? AND round_no = ? AND slot = ?
+                """,
+                (tournament_id, round_no, slot),
+            ).fetchone()
+            if rnd is None or match is None:
+                return (
+                    f"❌ Sfida {slot} del turno {round_no} non trovata per il torneo {year}."
+                )
+            if match["status"] != "awaiting_admin" or match["error_code"] != "tiebreak_tie":
+                return (
+                    f"ℹ️ La sfida {slot} del turno {round_no} ({rnd['name']}) non è "
+                    f"in attesa di una parità da risolvere (stato: {match['status']})."
+                )
+            tb_poll = get_poll_by_poll_id(conn, str(match["tiebreak_poll_id"] or ""))
+            options = get_options(tb_poll) if tb_poll is not None else []
+            counts = get_counts(tb_poll) if tb_poll is not None else []
+
+        results: list[dict] = []
+        for idx, meta in enumerate(options):
+            item = dict(meta)
+            item["voter_count"] = (
+                int(counts[idx]["voter_count"]) if idx < len(counts) else 0
+            )
+            results.append(item)
+        if not results:
+            try:
+                parsed = json.loads(match["results_json"] or "[]")
+            except (ValueError, TypeError):
+                parsed = []
+            if isinstance(parsed, list):
+                results = [dict(r) for r in parsed if isinstance(r, dict)]
+        if not results:
+            return (
+                "❌ Dati della sfida non disponibili: risoluzione manuale necessaria."
+            )
+
+        top = max(int(r.get("voter_count", 0)) for r in results)
+        tied = [r for r in results if int(r.get("voter_count", 0)) == top]
+        tied.sort(key=lambda r: str(r.get("label")))
+        labels = [str(r.get("label")) for r in tied]
+        if len(tied) < 2:
+            return "ℹ️ La sfida non presenta una parità in attesa."
+        if wanted not in labels:
+            return (
+                f"❌ Etichetta non valida. Candidati in parità: {', '.join(labels)}."
+            )
+        chosen = next(r for r in tied if str(r.get("label")) == wanted)
+        try:
+            chosen_seed = int(chosen["seed"])
+        except (KeyError, TypeError, ValueError):
+            return "❌ Impossibile determinare il candidato scelto: dati incompleti."
+        rest = [
+            r
+            for r in results
+            if r is not chosen
+        ]
+        rest.sort(
+            key=lambda r: (-int(r.get("voter_count", 0)), str(r.get("label")))
+        )
+        final_results = [chosen] + rest
+        now_iso = to_iso(now)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tournament_matches
+                SET status = 'completed', winner_seed = ?, results_json = ?,
+                    error_code = NULL, updated_at_utc = ?
+                WHERE id = ? AND status = 'awaiting_admin'
+                """,
+                (
+                    chosen_seed,
+                    json.dumps(final_results),
+                    now_iso,
+                    int(match["id"]),
+                ),
+            )
+            if cur.rowcount != 1:
+                return "ℹ️ La sfida è già stata risolta."
+            remaining = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS n FROM tournament_matches
+                    WHERE tournament_id = ? AND status = 'awaiting_admin'
+                    """,
+                    (tournament_id,),
+                ).fetchone()["n"]
+            )
+            if remaining == 0:
+                conn.execute(
+                    """
+                    UPDATE tournaments SET status = 'active', updated_at_utc = ?
+                    WHERE id = ? AND status = 'awaiting_admin'
+                    """,
+                    (now_iso, tournament_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE tournament_rounds SET status = 'poll_open'
+                    WHERE tournament_id = ? AND round_no = ? AND status = 'awaiting_admin'
+                    """,
+                    (tournament_id, round_no),
+                )
+        if remaining > 0:
+            return (
+                f"✅ Parità risolta nella sfida {slot} del turno {round_no} ({rnd['name']}): "
+                f"vince {wanted}. Sfide ancora in attesa di amministratore: {remaining}."
+            )
+        await self.tick(now)
+        after = self._get_tournament(tournament_id)
+        suffix = (
+            " Torneo concluso: campione annunciato nel canale."
+            if after is not None and after["status"] == "completed"
+            else " Torneo fatto ripartire."
+        )
+        return (
+            f"✅ Parità risolta nella sfida {slot} del turno {round_no} ({rnd['name']}): "
+            f"vince {wanted}.{suffix}"
+        )
 
     async def _announce_champion(self, tournament_id: int, now: datetime) -> None:
         tournament = self._get_tournament(tournament_id)

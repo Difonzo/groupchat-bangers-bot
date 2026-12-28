@@ -112,6 +112,28 @@ CREATE TABLE IF NOT EXISTS polls (
 CREATE INDEX IF NOT EXISTS idx_polls_status_close ON polls(status, close_at_utc);
 CREATE INDEX IF NOT EXISTS idx_polls_ref ON polls(kind, ref_id);
 
+CREATE TABLE IF NOT EXISTS manual_polls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status TEXT NOT NULL,
+    question TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL,
+    options_json TEXT NOT NULL,
+    listing_channel_message_id INTEGER,
+    result_channel_message_id INTEGER,
+    poll_id TEXT,
+    poll_message_id INTEGER,
+    tiebreak_poll_id TEXT,
+    tiebreak_poll_message_id INTEGER,
+    winner_chat_id INTEGER,
+    winner_message_id INTEGER,
+    winner_label TEXT,
+    results_json TEXT,
+    error_code TEXT,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    finalized_at_utc TEXT
+);
+
 CREATE TABLE IF NOT EXISTS tournaments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     year INTEGER NOT NULL UNIQUE,
