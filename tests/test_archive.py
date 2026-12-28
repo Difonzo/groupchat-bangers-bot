@@ -90,7 +90,7 @@ async def test_context_does_not_cross_topics_in_reply_chain(runtime, gateway, cl
     assert any("Contesto incompleto" in t for t in gateway.channel_texts())
 
 
-async def test_archive_block_is_delimited_by_two_separators(runtime, gateway, clock):
+async def test_archive_block_has_single_opening_separator(runtime, gateway, clock):
     base = ensure_utc(clock.now)
     await observe(runtime, 1, 70, date=base - timedelta(minutes=1))
     await observe(runtime, 2, 71, date=base)
@@ -100,32 +100,30 @@ async def test_archive_block_is_delimited_by_two_separators(runtime, gateway, cl
     assert outcome.status == "archived"
     assert gateway.forwarded_ids() == [70, 71, 72]
     texts = gateway.channel_texts()
-    # Una linea apre il blocco (cliccabile), una lo chiude; niente intestazione.
+    # Solo linea di apertura (cliccabile); nessuna linea di chiusura.
     lines = dash_lines(texts)
-    assert len(lines) == 2
+    assert len(lines) == 1
     assert lines[0] == (
         "-" * 16
         + ' <a href="https://t.me/c/1111111111/71">🔗 Apri nel gruppo</a> '
         + "-" * 16
     )
-    assert lines[1] == "-" * 32
     assert not any("Archivio messaggio" in t for t in texts)
     with runtime.db.read() as conn:
         import json as _json
 
         row = get_message(conn, group, 71)
         plan = _json.loads(row.archive_plan_json)
-        assert plan.get("closing_marker_sent") is True
+        assert "closing_marker_sent" not in plan
         # Il riferimento all'archivio punta alla linea di apertura.
         assert row.archive_header_id is not None
-    # Ordine reale delle chiamate: apertura -> inoltri -> chiusura.
-    tail = gateway.calls[-5:]
+    # Ordine reale delle chiamate: apertura -> inoltri (nessuna chiusura).
+    tail = gateway.calls[-4:]
     assert tail == [
         ("send_message", runtime.settings.private_channel_id),
         ("forward_message", 70),
         ("forward_message", 71),
         ("forward_message", 72),
-        ("send_message", runtime.settings.private_channel_id),
     ]
 
 
@@ -148,44 +146,11 @@ async def test_failed_archive_resumes_same_block_without_duplicate_opening(
     assert outcome2.status == "archived"
     assert gateway.forwarded_ids() == [95]
     texts = gateway.channel_texts()
-    assert len(dash_lines(texts)) == 2
+    assert len(dash_lines(texts)) == 1
     assert len([t for t in texts if "Apri nel gruppo" in t]) == 1
     with runtime.db.read() as conn:
         row = get_message(conn, group, 95)
         assert row.archive_state == "archived"
-
-
-async def test_closing_separator_failure_marks_failed_and_can_resume(
-    runtime, gateway, clock
-):
-    base = ensure_utc(clock.now)
-    group = runtime.settings.source_group_id
-    await observe(runtime, 1, 96, date=base)
-    original_send = gateway.send_message
-    state = {"calls": 0}
-
-    async def flaky_send(chat_id, text, **kwargs):
-        state["calls"] += 1
-        if state["calls"] == 2:
-            raise GatewayError("bad_request", retryable=False)
-        return await original_send(chat_id, text, **kwargs)
-
-    gateway.send_message = flaky_send
-    try:
-        outcome = await runtime.archive.archive_message(group, 96, "manual")
-    finally:
-        gateway.send_message = original_send
-    assert outcome.status == "failed"
-    with runtime.db.read() as conn:
-        row = get_message(conn, group, 96)
-        assert row.archive_state == "failed"
-        assert row.archive_error_code == "bad_request"
-        assert 96 in row.posts
-    assert len(dash_lines(gateway.channel_texts())) == 1  # manca la chiusura
-    outcome2 = await runtime.archive.archive_message(group, 96, "manual")
-    assert outcome2.status == "archived"
-    assert gateway.forwarded_ids() == [96]  # non reinoltra il candidato
-    assert len(dash_lines(gateway.channel_texts())) == 2
 
 
 async def test_failure_logs_do_not_include_message_id(runtime, gateway, clock, caplog):
@@ -241,7 +206,7 @@ async def test_archive_retryable_failure_resumes_without_duplicate_header(
     assert gateway.forwarded_ids() == [80]
     outcomes = await runtime.archive.archive_pending()
     assert len(outcomes) == 1 and outcomes[0].status == "archived"
-    assert len(dash_lines(gateway.channel_texts())) == 2  # aggiunta linea di chiusura
+    assert len(dash_lines(gateway.channel_texts())) == 1  # nessuna linea di chiusura
     assert gateway.forwarded_ids() == [80, 81]
 
 
@@ -319,7 +284,7 @@ async def test_nomination_prestart_message_partial_context(runtime, gateway, clo
         assert row.archive_reason == "manual"
     texts = gateway.channel_texts()
     assert any("Contesto incompleto" in t for t in texts)
-    assert len(dash_lines(texts)) == 2
+    assert len(dash_lines(texts)) == 1
     assert any("Apri nel gruppo" in t and "https://t.me/c/1111111111/100/900" in t for t in texts)
     assert not any("Archivio messaggio" in t for t in texts)
 

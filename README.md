@@ -9,7 +9,7 @@ ufficiale, long polling.
 
 - **Archivio automatico**: quando un messaggio raggiunge `AUTO_FORWARD_REACTIONS` reaction totali viene inoltrato una sola volta nel canale privato. Se scende sotto soglia resta archiviato. All'avvio i messaggi già oltre soglia vengono messi in coda.
 - **Contesto**: fino a `CONTEXT_MESSAGES_BEFORE`/`AFTER` messaggi vicini nello stesso topic entro `CONTEXT_WINDOW_MINUTES`, più la catena dei reply (max `MAX_REPLY_CHAIN_DEPTH`), in ordine cronologico.
-- **Formato nel canale**: ogni archivio è un blocco delimitato da due linee di trattini. La linea di apertura ha i trattini spezzati al centro da un link solo sulla scritta `🔗 Apri nel gruppo` (`---------------- <a>🔗 Apri nel gruppo</a> ----------------`) che apre il messaggio originale nel gruppo; la chiusura è `--------------------------------`. Se un messaggio non è inoltraibile compare `⚠️ Contesto incompleto`. Il link funziona solo per chi è membro del gruppo.
+- **Formato nel canale**: la linea di apertura ha i trattini spezzati a metà da un link solo sulla scritta `🔗 Apri nel gruppo` (`---------------- <a>🔗 Apri nel gruppo</a> ----------------`) che apre il messaggio originale nel gruppo; sotto ci sono i messaggi del contesto. Non c’è linea di chiusura. Se un messaggio non è inoltraibile compare `⚠️ Contesto incompleto`. Il link funziona solo per chi è membro del gruppo.
 - **Nomina manuale**: `/nomina` come risposta a un messaggio lo archivia anche sotto soglia. Ogni utente può usare `/nomina` al massimo `MONTHLY_NOMINATION_LIMIT` volte per mese di calendario (default 5); il conteggio salva solo un HMAC dell'utente, non l'ID Telegram.
 - **Classifica mensile**: mese di calendario in `Europe/Rome`; ordina per reaction ↓, risposte dirette ↓, data e `message_id` ↑. Shortlist fino a `MONTHLY_SHORTLIST_SIZE` (max 10): prima gli archiviati, poi i migliori non archiviati con 4, 3, 2 e infine 1 reaction (zero reaction esclusi salvo nomina manuale). Con meno di 2 candidati nessun sondaggio.
 - **Sondaggio mensile**: anonimo, scelta singola, revoto consentito, durata `MONTHLY_VOTE_DURATION_HOURS`. Parità → spareggio anonimo; se persiste, avviso agli admin e `/risolvi`.
@@ -108,7 +108,7 @@ Avviso da pubblicare nel gruppo:
 pytest -q
 ```
 
-I test usano dati sintetici e un gateway finto, senza rete, e coprono reaction, contesto, archivio, classifica, sondaggi manuali/mensili, torneo, retention, privacy, configurazione, errori Telegram, menu comandi e quota mensile `/nomina` (123 test).
+I test usano dati sintetici e un gateway finto, senza rete, e coprono reaction, contesto, archivio, classifica, sondaggi manuali/mensili, torneo, retention, privacy, configurazione, errori Telegram, menu comandi e quota mensile `/nomina` (122 test).
 
 ## Limiti principali
 

@@ -1,8 +1,8 @@
-"""Archiviazione nel canale privato: blocco delimitato da linee di separazione.
+"""Archiviazione nel canale privato: blocco aperto da una linea di separazione.
 
 Il contenuto dei messaggi non viene mai salvato: si usa esclusivamente
-forwardMessage di Telegram, in ordine cronologico. Ogni blocco archivio è
-racchiuso tra due linee di trattini; i riferimenti ai post creati sono salvati
+forwardMessage di Telegram, in ordine cronologico. Ogni archivio inizia con
+una linea di trattini cliccabile; i riferimenti ai post creati sono salvati
 per evitare duplicati e per collegare classifiche e torneo.
 """
 
@@ -31,7 +31,6 @@ from .timeutil import to_iso
 
 logger = logging.getLogger(__name__)
 
-SEPARATOR_LINE = "-" * 32
 SEPARATOR_HALF = "-" * 16
 INCOMPLETE_NOTE = "⚠️ Contesto incompleto: alcuni messaggi non sono stati inoltrati."
 
@@ -245,7 +244,6 @@ class ArchiveService:
                     "incomplete": bool(context_plan.incomplete),
                     "failed_items": [],
                     "note_sent": False,
-                    "closing_marker_sent": False,
                 }
                 update_archive_fields(
                     conn,
@@ -344,7 +342,7 @@ class ArchiveService:
                 original_date=result.original_date_utc,
             )
 
-        # 3. Nota di contesto incompleto (dentro il blocco, prima della chiusura)
+        # 3. Nota di contesto incompleto (in coda al blocco)
         if incomplete and not plan.get("note_sent"):
             try:
                 await self.gateway.send_message(channel_id, INCOMPLETE_NOTE)
@@ -354,23 +352,7 @@ class ArchiveService:
             plan["incomplete"] = True
             self._save_plan(chat_id, message_id, plan)
 
-        # 4. Linea di chiusura del blocco (separatore verso l'archivio successivo)
-        if not plan.get("closing_marker_sent"):
-            try:
-                await self.gateway.send_message(channel_id, SEPARATOR_LINE)
-            except GatewayError as exc:
-                logger.warning(
-                    "Invio separatore di chiusura fallito: codice=%s", exc.code
-                )
-                if exc.retryable:
-                    self._mark_retryable(chat_id, message_id, exc.code)
-                    return ArchiveOutcome(status="pending")
-                self._mark_failed(chat_id, message_id, exc.code)
-                return ArchiveOutcome(status="failed")
-            plan["closing_marker_sent"] = True
-            self._save_plan(chat_id, message_id, plan)
-
-        # 5. Finalizzazione
+        # 4. Finalizzazione
         final_iso = to_iso(self.clock())
         with self.db.transaction() as conn:
             row = get_message(conn, chat_id, message_id)

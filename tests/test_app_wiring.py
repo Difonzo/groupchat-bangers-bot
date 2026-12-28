@@ -311,5 +311,5 @@ async def test_startup_recovers_inflight_archive_without_duplicate_header(
     with db.read() as conn:
         row = get_message(conn, group, 10)
         assert row.archive_state == "archived"
-    assert len(dash_lines(gateway.channel_texts())) == 2  # apertura + chiusura, senza duplicati
+    assert len(dash_lines(gateway.channel_texts())) == 1  # nessun duplicato, nessuna chiusura
     assert gateway.forwarded_ids() == [10]

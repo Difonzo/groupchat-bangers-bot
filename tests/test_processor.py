@@ -60,7 +60,7 @@ async def test_individual_reactions_threshold_archive_once(runtime, gateway, clo
 
     texts = gateway.channel_texts()
     lines = dash_lines(texts)
-    assert len(lines) == 2
+    assert len(lines) == 1
     # Apertura: trattini a sinistra/destra, link solo sulla scritta centrale.
     assert lines[0] == (
         "-" * 16
@@ -72,8 +72,6 @@ async def test_individual_reactions_threshold_archive_once(runtime, gateway, clo
         if "Apri nel gruppo" in m.text
     )
     assert opening_message.parse_mode == "HTML"
-    # Chiusura: semplice linea di trattini.
-    assert lines[1] == "-" * 32
     assert not any("Archivio messaggio" in t for t in texts)
     assert not any("Candidato:" in t for t in texts)
 
@@ -82,7 +80,7 @@ async def test_individual_reactions_threshold_archive_once(runtime, gateway, clo
         ReactionEvent(21, group, 100, (), ("emoji:🔥",))
     )
     assert gateway.forwarded_ids() == [100]
-    assert len(dash_lines(gateway.channel_texts())) == 2
+    assert len(dash_lines(gateway.channel_texts())) == 1
     with runtime.db.read() as conn:
         assert total_reactions(conn, group, 100) == 6
 
@@ -199,7 +197,7 @@ async def test_aggregate_update_for_unknown_prestart_message_marks_partial(
         assert row.date_utc == to_iso(original_date)
     texts = gateway.channel_texts()
     assert any("Contesto incompleto" in t for t in texts)
-    assert len(dash_lines(texts)) == 2
+    assert len(dash_lines(texts)) == 1
 
 
 async def test_reactions_outside_source_group_ignored(runtime, gateway, clock):
