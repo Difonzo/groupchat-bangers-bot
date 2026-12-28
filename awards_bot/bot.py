@@ -30,6 +30,54 @@ ALLOWED_UPDATES = [
     "poll",
 ]
 
+# Menu comandi: solo 2 comandi pubblici in inglese; gli altri solo agli admin.
+PUBLIC_BOT_COMMANDS = (
+    ("nomina", "Archive the message you reply to"),
+    ("help", "Show available commands"),
+)
+ADMIN_BOT_COMMANDS = PUBLIC_BOT_COMMANDS + (
+    ("stato", "Bot status (admin)"),
+    ("votazioni", "Open and recent polls (admin)"),
+    ("risolvi", "Resolve pending ties (admin)"),
+    ("sondaggio", "Start a manual poll: /sondaggio [N] [duration] (admin)"),
+)
+
+
+async def configure_bot_commands(bot: Any, settings: Settings) -> None:
+    """Imposta il menu comandi per scope: pubblico di default, admin solo a loro."""
+    from telegram import (
+        BotCommand,
+        BotCommandScopeChat,
+        BotCommandScopeChatMember,
+        BotCommandScopeDefault,
+    )
+
+    public_commands = [BotCommand(cmd, desc) for cmd, desc in PUBLIC_BOT_COMMANDS]
+    admin_commands = [BotCommand(cmd, desc) for cmd, desc in ADMIN_BOT_COMMANDS]
+
+    async def _set(commands: list[Any], scope: Any, label: str) -> None:
+        try:
+            await bot.set_my_commands(commands, scope=scope)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Menu comandi non aggiornato (%s): %s", label, type(exc).__name__
+            )
+
+    await _set(public_commands, BotCommandScopeDefault(), "default")
+    for admin_id in settings.admin_user_ids:
+        await _set(
+            admin_commands,
+            BotCommandScopeChat(chat_id=int(admin_id)),
+            "chat admin",
+        )
+        await _set(
+            admin_commands,
+            BotCommandScopeChatMember(
+                chat_id=int(settings.source_group_id), user_id=int(admin_id)
+            ),
+            "gruppo admin",
+        )
+
 
 def _topic_id(message: Any) -> int | None:
     if getattr(message, "is_topic_message", False):
@@ -147,6 +195,7 @@ def create_application(settings: Settings):
 
     async def post_init(application: Any) -> None:
         runtime: BotRuntime = box["runtime"]
+        await configure_bot_commands(application.bot, settings)
         await runtime.recover_startup()
         runtime.start_background()
 
@@ -161,6 +210,10 @@ def create_application(settings: Settings):
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .concurrent_updates(False)
+        .connect_timeout(20)
+        .read_timeout(20)
+        .write_timeout(20)
+        .pool_timeout(10)
         .build()
     )
     gateway = TelegramBotGateway(application.bot)
@@ -215,4 +268,5 @@ def run_bot(settings: Settings) -> None:
     application.run_polling(
         allowed_updates=ALLOWED_UPDATES,
         drop_pending_updates=False,
+        bootstrap_retries=10,
     )

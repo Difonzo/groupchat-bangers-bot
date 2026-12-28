@@ -8,7 +8,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from cryptography.fernet import Fernet
 
 from awards_bot.app_core import BotRuntime
 from awards_bot.config import Settings, load_settings
@@ -79,7 +78,6 @@ class FakeGateway:
         self._poll_by_message: dict[tuple[int, int], FakePoll] = {}
         self._poll_counter = itertools.count(1)
         self.original_dates: dict[tuple[int, int], datetime] = {}
-        self.chat_admins: set[tuple[int, int]] = set()
         self.failures: dict[tuple, deque[GatewayError]] = defaultdict(deque)
         self.calls: list[tuple] = []
 
@@ -195,11 +193,6 @@ class FakeGateway:
             is_closed=True,
         )
 
-    async def get_chat_member_status(self, chat_id: int, user_id: int) -> str:
-        self.calls.append(("get_chat_member_status", chat_id, user_id))
-        if (chat_id, user_id) in self.chat_admins:
-            return "administrator"
-        return "member"
 
 
 @pytest.fixture
@@ -209,8 +202,6 @@ def base_env(tmp_path):
         "SOURCE_GROUP_ID": "-1001111111111",
         "PRIVATE_CHANNEL_ID": "-1002222222222",
         "TIMEZONE": "Europe/Rome",
-        "REMINDER_ENCRYPTION_KEY": Fernet.generate_key().decode(),
-        "OWNER_HMAC_KEY": "synthetic-hmac-key-for-tests-0123456789",
         "DATABASE_PATH": str(tmp_path / "test.sqlite3"),
         "AUTO_FORWARD_REACTIONS": "5",
         "MONTHLY_SHORTLIST_SIZE": "10",
@@ -221,9 +212,8 @@ def base_env(tmp_path):
         "MONTHLY_VOTE_DURATION_HOURS": "24",
         "TOURNAMENT_ROUND_HOURS": "24",
         "TIEBREAK_VOTE_HOURS": "12",
-        "REMINDER_MIN_MINUTES": "1",
-        "REMINDER_MAX_DAYS": "365",
-        "REMINDER_MAX_LATE_DAYS": "7",
+        "MANUAL_POLL_MIN_MINUTES": "1",
+        "MANUAL_POLL_MAX_DAYS": "365",
         "METADATA_RETENTION_MONTHS": "13",
         "ADMIN_USER_IDS": "9001,9002",
     }

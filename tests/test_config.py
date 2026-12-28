@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-from cryptography.fernet import Fernet
 
 from awards_bot.config import ConfigError, load_settings
 
@@ -19,6 +18,8 @@ def test_valid_configuration_with_defaults(base_env):
     assert settings.admin_user_ids == (9001, 9002)
     assert settings.tournament_extra_finalists == "runner_up"
     assert settings.tournament_seeding == "standard"
+    assert settings.manual_poll_min_minutes == 1
+    assert settings.manual_poll_max_days == 365
 
 
 def test_missing_required_variable_mentions_name_not_secrets(base_env):
@@ -28,8 +29,6 @@ def test_missing_required_variable_mentions_name_not_secrets(base_env):
     message = str(excinfo.value)
     assert "TELEGRAM_BOT_TOKEN" in message
     assert token not in message
-    assert base_env["REMINDER_ENCRYPTION_KEY"] not in message
-    assert base_env["OWNER_HMAC_KEY"] not in message
 
 
 def test_missing_each_required_variable(base_env):
@@ -37,8 +36,6 @@ def test_missing_each_required_variable(base_env):
         "TELEGRAM_BOT_TOKEN",
         "SOURCE_GROUP_ID",
         "PRIVATE_CHANNEL_ID",
-        "REMINDER_ENCRYPTION_KEY",
-        "OWNER_HMAC_KEY",
     ]
     for name in required:
         env = dict(base_env)
@@ -48,14 +45,22 @@ def test_missing_each_required_variable(base_env):
         assert name in str(excinfo.value)
 
 
-def test_invalid_numbers_do_not_include_secrets(base_env):
+def test_invalid_numbers_do_not_include_token(base_env):
     base_env["AUTO_FORWARD_REACTIONS"] = "cinque"
     with pytest.raises(ConfigError) as excinfo:
         load_settings(base_env)
     message = str(excinfo.value)
     assert "AUTO_FORWARD_REACTIONS" in message
     assert base_env["TELEGRAM_BOT_TOKEN"] not in message
-    assert base_env["REMINDER_ENCRYPTION_KEY"] not in message
+
+
+def test_removed_reminder_variables_are_not_required(base_env):
+    # Le vecchie variabili della funzione promemoria sono ignorate.
+    assert "REMINDER_ENCRYPTION_KEY" not in base_env
+    assert "OWNER_HMAC_KEY" not in base_env
+    settings = load_settings(base_env)
+    assert not hasattr(settings, "reminder_encryption_key")
+    assert not hasattr(settings, "owner_hmac_key")
 
 
 @pytest.mark.parametrize(
@@ -67,8 +72,8 @@ def test_invalid_numbers_do_not_include_secrets(base_env):
         ("MONTHLY_SHORTLIST_SIZE", "1"),
         ("CONTEXT_WINDOW_MINUTES", "-1"),
         ("MONTHLY_VOTE_DURATION_HOURS", "0"),
-        ("REMINDER_MIN_MINUTES", "0"),
-        ("REMINDER_MAX_LATE_DAYS", "-1"),
+        ("MANUAL_POLL_MIN_MINUTES", "0"),
+        ("MANUAL_POLL_MAX_DAYS", "0"),
         ("METADATA_RETENTION_MONTHS", "0"),
         ("TOURNAMENT_EXTRA_FINALISTS", "casuale"),
         ("TOURNAMENT_SEEDING", "altro"),
@@ -83,36 +88,7 @@ def test_invalid_values(base_env, name, value):
         load_settings(base_env)
 
 
-def test_bad_encryption_key_does_not_leak_key(base_env):
-    bad_key = "chiave-segreta-non-valida-123456"
-    base_env["REMINDER_ENCRYPTION_KEY"] = bad_key
-    with pytest.raises(ConfigError) as excinfo:
-        load_settings(base_env)
-    message = str(excinfo.value)
-    assert "REMINDER_ENCRYPTION_KEY" in message
-    assert bad_key not in message
-
-
-def test_hmac_key_constraints(base_env):
-    base_env["OWNER_HMAC_KEY"] = "corta"
-    with pytest.raises(ConfigError) as excinfo:
-        load_settings(base_env)
-    assert "corta" not in str(excinfo.value)
-
-    base_env["OWNER_HMAC_KEY"] = base_env["REMINDER_ENCRYPTION_KEY"]
-    with pytest.raises(ConfigError):
-        load_settings(base_env)
-
-
-def test_invalid_encryption_key_empty(base_env):
-    base_env["REMINDER_ENCRYPTION_KEY"] = "   "
-    with pytest.raises(ConfigError) as excinfo:
-        load_settings(base_env)
-    assert "REMINDER_ENCRYPTION_KEY" in str(excinfo.value)
-
-
 def test_custom_valid_settings(base_env):
-    base_env["REMINDER_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
     base_env["TOURNAMENT_EXTRA_FINALISTS"] = "none"
     base_env["TOURNAMENT_SEEDING"] = "random"
     base_env["ADMIN_USER_IDS"] = ""

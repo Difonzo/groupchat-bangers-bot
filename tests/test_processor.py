@@ -67,7 +67,7 @@ async def test_individual_reactions_threshold_archive_once(runtime, gateway, clo
     assert "Reaction: 5 · Risposte dirette: 0" in header[0]
     assert "soglia reaction raggiunta (5)" in header[0]
     assert "Candidato" in header[0]
-    assert any(t == "👉 Messaggio candidato" for t in texts)
+    assert any(t == "-" * 32 for t in texts)
 
     # Una reaction successiva aggiorna i metadati ma non duplica l'archivio.
     await runtime.processor.handle_reaction(
@@ -327,7 +327,7 @@ async def test_admin_commands_restricted_and_no_secrets(runtime, gateway, clock)
     text = gateway.sent_to(group)[-1].text
     assert "Stato bot" in text
     assert runtime.settings.telegram_bot_token not in text
-    assert runtime.settings.owner_hmac_key not in text
+    assert "Promemoria" not in text
 
     await runtime.processor.handle_message(
         make_event(

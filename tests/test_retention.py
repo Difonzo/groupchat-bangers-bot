@@ -71,17 +71,9 @@ def test_retention_deletes_old_metadata_but_preserves_open_tournament_and_runs(r
             "INSERT INTO tournament_participants (tournament_id, seed, chat_id, message_id, source, source_month) VALUES (?, 1, ?, 3, 'monthly_winner', 1)",
             (old_t, GROUP),
         )
-        # processed_updates e promemoria.
+        # processed_updates.
         conn.execute("INSERT INTO processed_updates (update_id, processed_at) VALUES (1, ?)", (old_iso,))
         conn.execute("INSERT INTO processed_updates (update_id, processed_at) VALUES (2, ?)", ((now - timedelta(days=2)).isoformat(timespec="seconds"),))
-        conn.execute(
-            "INSERT INTO reminders (chat_id, owner_hmac, text_ciphertext, due_at_utc, created_at_utc, status, sent_at_utc) VALUES (?, 'h', NULL, ?, ?, 'sent', ?)",
-            (GROUP, old_iso, old_iso, old_iso),
-        )
-        conn.execute(
-            "INSERT INTO reminders (chat_id, owner_hmac, text_ciphertext, due_at_utc, created_at_utc, status) VALUES (?, 'h', 'cipher', ?, ?, 'pending')",
-            (GROUP, recent_iso, recent_iso),
-        )
 
     report = runtime.retention.cleanup(now)
     assert report.messages_deleted >= 1
@@ -100,9 +92,8 @@ def test_retention_deletes_old_metadata_but_preserves_open_tournament_and_runs(r
         # processed_updates vecchio rimosso, recente no.
         updates = {r["update_id"] for r in conn.execute("SELECT update_id FROM processed_updates").fetchall()}
         assert updates == {2}
-        # promemoria concluso vecchio rimosso, pendente recente resta.
-        statuses = [r["status"] for r in conn.execute("SELECT status FROM reminders").fetchall()]
-        assert statuses == ["pending"]
+        # Nessuna tabella reminders residua.
+        assert conn.execute("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='reminders'").fetchone()["n"] == 0
         # torneo concluso vecchio rimosso.
         assert conn.execute("SELECT COUNT(*) AS n FROM tournaments WHERE year = 2025").fetchone()["n"] == 0
         assert conn.execute("SELECT COUNT(*) AS n FROM tournaments WHERE year = 2026").fetchone()["n"] == 1

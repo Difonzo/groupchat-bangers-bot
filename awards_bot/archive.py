@@ -33,7 +33,7 @@ from .timeutil import format_local, to_iso, to_local
 
 logger = logging.getLogger(__name__)
 
-HEADER_MARKER = "👉 Messaggio candidato"
+HEADER_MARKER = "-" * 32  # linea di separazione prima del messaggio candidato
 INCOMPLETE_NOTE = "⚠️ Contesto incompleto: alcuni messaggi non sono stati inoltrati."
 
 
@@ -93,7 +93,7 @@ class ArchiveService:
             f"Reaction: {total} · Risposte dirette: {replies}",
             f"Motivo: {_reason_label(reason, self.settings.auto_forward_reactions)}",
             f"Contesto: {context_count} messaggi in ordine cronologico",
-            "Candidato: il messaggio contrassegnato con 👉 qui sotto",
+            "Candidato: il messaggio subito sotto la linea di separazione",
         ]
         return "\n".join(lines)
 
@@ -181,6 +181,33 @@ class ArchiveService:
                 count,
             )
         return count
+
+    def enqueue_reached_thresholds(self, threshold: int) -> int:
+        """Mette in coda i messaggi non ancora archiviati già oltre soglia.
+
+        Serve dopo un riavvio o dopo aver abbassato AUTO_FORWARD_REACTIONS:
+        l'archiviazione automatica non dipende solo dagli update di reaction.
+        """
+        now_iso = to_iso(self.clock())
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.chat_id, m.message_id
+                FROM messages m
+                WHERE m.archive_state = 'none'
+                  AND COALESCE((
+                      SELECT SUM(r.count) FROM reaction_counts r
+                      WHERE r.chat_id = m.chat_id AND r.message_id = m.message_id
+                  ), 0) >= ?
+                ORDER BY m.message_id
+                """,
+                (int(threshold),),
+            ).fetchall()
+            for row in rows:
+                request_archive(
+                    conn, int(row["chat_id"]), int(row["message_id"]), "auto", now_iso
+                )
+            return len(rows)
 
     async def archive_message(
         self, chat_id: int, message_id: int, reason: str
@@ -313,57 +340,87 @@ class ArchiveService:
             self._record_header(chat_id, message_id, header_id)
 
         # 2. Messaggi di contesto e candidato, in ordine cronologico
-        for item in plan.get("items", []):
+        items = plan.get("items", [])
+        for position, item in enumerate(items):
             orig_id = int(item["message_id"])
             is_candidate = bool(item.get("is_candidate"))
-            if orig_id in posts or orig_id in failed_items:
-                continue
 
-            if is_candidate and marker_id is None:
+            if orig_id in posts or orig_id in failed_items:
+                # Il candidato potrebbe essere già stato inoltrato in un tentativo
+                # precedente: assicura comunque la chiusura se seguono altri messaggi.
+                pass
+            else:
+                if is_candidate and marker_id is None:
+                    try:
+                        marker_id = await self.gateway.send_message(
+                            channel_id, HEADER_MARKER
+                        )
+                    except GatewayError as exc:
+                        logger.warning(
+                            "Invio marcatore candidato fallito: codice=%s", exc.code
+                        )
+                        if exc.retryable:
+                            self._mark_retryable(chat_id, message_id, exc.code)
+                            return ArchiveOutcome(status="pending")
+                        self._mark_failed(chat_id, message_id, exc.code)
+                        return ArchiveOutcome(status="failed")
+                    self._record_marker(chat_id, message_id, marker_id)
+
                 try:
-                    marker_id = await self.gateway.send_message(channel_id, HEADER_MARKER)
+                    result = await self.gateway.forward_message(
+                        channel_id=channel_id,
+                        from_chat_id=chat_id,
+                        message_id=orig_id,
+                    )
                 except GatewayError as exc:
                     logger.warning(
-                        "Invio marcatore candidato fallito: codice=%s", exc.code
+                        "Inoltro non riuscito: messaggio=%s codice=%s",
+                        orig_id,
+                        exc.code,
                     )
                     if exc.retryable:
                         self._mark_retryable(chat_id, message_id, exc.code)
                         return ArchiveOutcome(status="pending")
-                    self._mark_failed(chat_id, message_id, exc.code)
-                    return ArchiveOutcome(status="failed")
-                self._record_marker(chat_id, message_id, marker_id)
+                    if is_candidate:
+                        self._mark_failed(chat_id, message_id, exc.code)
+                        return ArchiveOutcome(status="failed")
+                    failed_items.add(orig_id)
+                    incomplete = True
+                    plan["failed_items"] = sorted(failed_items)
+                    plan["incomplete"] = True
+                    self._save_plan(chat_id, message_id, plan)
+                    continue
+                posts[orig_id] = result.channel_message_id
+                self._record_post(
+                    chat_id,
+                    message_id,
+                    orig_id,
+                    result.channel_message_id,
+                    is_candidate=is_candidate,
+                    original_date=result.original_date_utc,
+                )
 
-            try:
-                result = await self.gateway.forward_message(
-                    channel_id=channel_id,
-                    from_chat_id=chat_id,
-                    message_id=orig_id,
+            # Se dopo il candidato ci sono altri messaggi di contesto, una seconda
+            # linea di trattini chiude il blocco del candidato e lo separa da loro.
+            if is_candidate and orig_id in posts and not plan.get("closing_marker_sent"):
+                later_pending = any(
+                    int(later["message_id"]) not in posts
+                    and int(later["message_id"]) not in failed_items
+                    for later in items[position + 1 :]
                 )
-            except GatewayError as exc:
-                logger.warning(
-                    "Inoltro non riuscito: messaggio=%s codice=%s", orig_id, exc.code
-                )
-                if exc.retryable:
-                    self._mark_retryable(chat_id, message_id, exc.code)
-                    return ArchiveOutcome(status="pending")
-                if is_candidate:
-                    self._mark_failed(chat_id, message_id, exc.code)
-                    return ArchiveOutcome(status="failed")
-                failed_items.add(orig_id)
-                incomplete = True
-                plan["failed_items"] = sorted(failed_items)
-                plan["incomplete"] = True
-                self._save_plan(chat_id, message_id, plan)
-                continue
-            posts[orig_id] = result.channel_message_id
-            self._record_post(
-                chat_id,
-                message_id,
-                orig_id,
-                result.channel_message_id,
-                is_candidate=is_candidate,
-                original_date=result.original_date_utc,
-            )
+                if later_pending:
+                    try:
+                        await self.gateway.send_message(channel_id, HEADER_MARKER)
+                    except GatewayError as exc:
+                        logger.warning(
+                            "Invio separatore di chiusura fallito: codice=%s", exc.code
+                        )
+                        if exc.retryable:
+                            self._mark_retryable(chat_id, message_id, exc.code)
+                            return ArchiveOutcome(status="pending")
+                    else:
+                        plan["closing_marker_sent"] = True
+                        self._save_plan(chat_id, message_id, plan)
 
         # 3. Nota di contesto incompleto
         if incomplete and not plan.get("note_sent"):

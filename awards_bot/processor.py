@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from .archive import ArchiveService
 from .config import Settings
 from .db import Database
+from .durations import DurationParseError, parse_duration_value
 from .gateway import Gateway
 from .manual_polls import (
     MANUAL_POLL_DEFAULT_CANDIDATES,
@@ -44,7 +45,6 @@ from .polls import (
     list_recent_closed_polls,
     update_poll_snapshot,
 )
-from .reminders import ReminderParseError, ReminderService, parse_duration
 from .store import (
     apply_reaction_delta,
     ensure_placeholder,
@@ -63,15 +63,11 @@ logger = logging.getLogger(__name__)
 ADMIN_PRIVATE_COMMANDS = ("stato", "votazioni", "aiuto", "risolvi", "sondaggio")
 ADMIN_GROUP_COMMANDS = ("stato", "votazioni", "risolvi", "sondaggio")
 HELP_TEXT = (
-    "Comandi disponibili:\n"
-    "/nomina (rispondendo a un messaggio) — archivia il messaggio nel canale privato\n"
-    "/ricorda <durata> <testo> — es. 24h, 2h30m, 3g 4h (m=minuti, h=ore, g/d=giorni)\n"
-    "/promemoria — elenca i tuoi promemoria attivi\n"
-    "/annulla <id> — annulla un tuo promemoria\n"
-    "Amministratori: /stato, /votazioni, /risolvi, /sondaggio\n"
-    "Nota: /ricorda e il suo testo sono visibili nel gruppo come qualsiasi altro messaggio. "
-    "Il bot osserva i messaggi del gruppo mentre è attivo; quelli selezionati, con il "
-    "contesto, sono inoltrati nel canale privato."
+    "Available commands:\n"
+    "/nomina (reply to a message) — archive it in the private channel\n"
+    "Admin commands: /stato, /votazioni, /risolvi, /sondaggio\n"
+    "This bot observes message metadata while active; selected messages and their context "
+    "are forwarded to the private channel. Message texts are not stored."
 )
 
 
@@ -101,7 +97,6 @@ class UpdateProcessor:
         db: Database,
         gateway: Gateway,
         archive: ArchiveService,
-        reminders: ReminderService,
         clock: Callable[[], datetime],
         monthly: MonthlyService | None = None,
         tournament: TournamentService | None = None,
@@ -111,7 +106,6 @@ class UpdateProcessor:
         self.db = db
         self.gateway = gateway
         self.archive = archive
-        self.reminders = reminders
         self.clock = clock
         self.monthly = monthly
         self.tournament = tournament
@@ -139,7 +133,9 @@ class UpdateProcessor:
                     parsed = parse_command(event.command_text)
                     if parsed is not None:
                         cmd, args = parsed
-                        if cmd in ADMIN_PRIVATE_COMMANDS:
+                        if cmd in ("help", "aiuto"):
+                            deferred_commands.append((cmd, args, event))
+                        elif cmd in ADMIN_PRIVATE_COMMANDS:
                             if event.user_id in self.settings.admin_user_ids:
                                 deferred_commands.append((cmd, args, event))
             elif event.is_bot or event.user_id is None:
@@ -178,15 +174,9 @@ class UpdateProcessor:
                                         event.topic_id,
                                     )
                                 )
-                            elif row.archive_state == "sending":
-                                replies.append(
-                                    _Reply(
-                                        event.chat_id,
-                                        "⏳ L'archiviazione del messaggio è già in corso.",
-                                        event.topic_id,
-                                    )
-                                )
-                            elif row.archive_state == "pending":
+                            elif row.archive_state in ("pending", "sending"):
+                                # Nessun messaggio provvisorio in chat: si risponde
+                                # solo con un esito definitivo.
                                 nominate = (target_id, "existing")
                             else:
                                 request_archive(
@@ -198,43 +188,11 @@ class UpdateProcessor:
                                     allow_failed=True,
                                 )
                                 nominate = (target_id, "new")
-                    elif cmd == "ricorda":
-                        try:
-                            duration, text = parse_duration(
-                                args,
-                                min_minutes=self.settings.reminder_min_minutes,
-                                max_days=self.settings.reminder_max_days,
-                            )
-                        except ReminderParseError as exc:
-                            replies.append(
-                                _Reply(event.chat_id, str(exc), event.topic_id)
-                            )
-                        else:
-                            base = event.date_utc or now
-                            due = base + duration
-                            reminder_id = self.reminders.create(
-                                conn,
-                                chat_id=event.chat_id,
-                                topic_id=event.topic_id,
-                                user_id=event.user_id,
-                                text=text,
-                                due_at=due,
-                                created_at=base,
-                            )
-                            replies.append(
-                                _Reply(
-                                    event.chat_id,
-                                    f"⏰ Promemoria #{reminder_id} impostato per "
-                                    f"{format_local(due, self.tz)} ({self.settings.timezone}).",
-                                    event.topic_id,
-                                )
-                            )
                     elif cmd in (
-                        "promemoria",
-                        "annulla",
                         "stato",
                         "votazioni",
                         "aiuto",
+                        "help",
                         "risolvi",
                         "sondaggio",
                     ):
@@ -252,52 +210,40 @@ class UpdateProcessor:
             await self._send(reply.chat_id, reply.text, reply.topic_id)
 
         if nominate is not None:
-            target_id, mode = nominate
-            if mode == "existing" and self._state_is_sending(event.chat_id, target_id):
-                await self._send(
-                    event.chat_id,
-                    "⏳ L'archiviazione del messaggio è già in corso.",
-                    event.topic_id,
+            target_id, _mode = nominate
+            try:
+                outcome = await self.archive.archive_message(
+                    event.chat_id, target_id, "manual"
                 )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Errore imprevisto durante nomina: %s", type(exc).__name__
+                )
+                outcome = None
+            if outcome is None:
+                text = "❌ Non è stato possibile archiviare il messaggio."
+            elif outcome.status == "archived":
+                text = "✅ Messaggio archiviato nel canale."
+                if not outcome.complete:
+                    text += " Contesto parziale: alcuni messaggi non sono disponibili."
+            elif outcome.status == "already":
+                text = "ℹ️ Il messaggio è già archiviato nel canale."
+                if outcome.complete is False:
+                    text += " Contesto parziale."
+            elif outcome.status in ("pending", "in_progress"):
+                # In attesa di retry o già in corso: nessun messaggio provvisorio
+                # destinato a restare appeso nella chat del gruppo.
+                text = ""
             else:
-                try:
-                    outcome = await self.archive.archive_message(
-                        event.chat_id, target_id, "manual"
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.error(
-                        "Errore imprevisto durante nomina: %s", type(exc).__name__
-                    )
-                    outcome = None
-                if outcome is None:
-                    text = "❌ Non è stato possibile archiviare il messaggio."
-                elif outcome.status == "archived":
-                    text = "✅ Messaggio archiviato nel canale."
-                    if not outcome.complete:
-                        text += " Contesto parziale: alcuni messaggi non sono disponibili."
-                elif outcome.status == "already":
-                    text = "ℹ️ Il messaggio è già archiviato nel canale."
-                    if outcome.complete is False:
-                        text += " Contesto parziale."
-                elif outcome.status in ("pending", "in_progress"):
-                    text = "⏳ Archiviazione in corso: verrà completata appena possibile."
-                else:
-                    text = (
-                        "❌ Non è stato possibile archiviare il messaggio "
-                        "(potrebbe essere stato cancellato o non essere inoltrabbile)."
-                    )
+                text = (
+                    "❌ Non è stato possibile archiviare il messaggio "
+                    "(potrebbe essere stato cancellato o non essere inoltrabbile)."
+                )
+            if text:
                 await self._send(event.chat_id, text, event.topic_id)
 
         for cmd, args, cmd_event in deferred_commands:
             await self._run_command(cmd, args, cmd_event, now)
-
-    def _state_is_sending(self, chat_id: int, message_id: int) -> bool:
-        with self.db.read() as conn:
-            row = conn.execute(
-                "SELECT archive_state FROM messages WHERE chat_id = ? AND message_id = ?",
-                (chat_id, message_id),
-            ).fetchone()
-        return row is not None and row["archive_state"] == "sending"
 
     async def _run_command(
         self, cmd: str, args: str, event: MessageEvent, now: datetime
@@ -308,9 +254,7 @@ class UpdateProcessor:
         is_config_admin = user_id in self.settings.admin_user_ids
         topic_id = None if is_private else event.topic_id
 
-        if cmd == "aiuto":
-            if is_private and not is_config_admin:
-                return
+        if cmd in ("aiuto", "help"):
             await self._send(chat_id, HELP_TEXT, topic_id)
             return
 
@@ -350,63 +294,6 @@ class UpdateProcessor:
                 return
             text = await self._handle_sondaggio(args, now)
             await self._send(chat_id, text, topic_id)
-            return
-
-        if cmd == "promemoria":
-            views = self.reminders.list_for_owner(chat_id, user_id)
-            if not views:
-                await self._send(chat_id, "Nessun promemoria attivo.", topic_id)
-                return
-            lines = ["📋 I tuoi promemoria attivi:"]
-            for view in views:
-                short = view.text if len(view.text) <= 120 else view.text[:117] + "..."
-                lines.append(
-                    f"#{view.id} — {format_local(view.due_at, self.tz)} — {short}"
-                )
-            await self._send(chat_id, "\n".join(lines), topic_id)
-            return
-
-        if cmd == "annulla":
-            raw = args.strip().lstrip("#")
-            try:
-                reminder_id = int(raw.split()[0], 10) if raw else -1
-            except (ValueError, IndexError):
-                reminder_id = -1
-            if reminder_id <= 0:
-                await self._send(chat_id, "Uso: /annulla <id>", topic_id)
-                return
-            record = self.reminders.get(chat_id, reminder_id)
-            if record is None:
-                await self._send(chat_id, f"Promemoria #{reminder_id} non trovato.", topic_id)
-                return
-            if record.status != "pending":
-                await self._send(
-                    chat_id, f"Il promemoria #{reminder_id} non è più attivo.", topic_id
-                )
-                return
-            authorised = self.reminders.is_owner(record, user_id) or is_config_admin
-            if not authorised and not is_private:
-                try:
-                    status = await self.gateway.get_chat_member_status(chat_id, user_id)
-                except GatewayError as exc:
-                    logger.warning(
-                        "Verifica amministratore fallita: codice=%s", exc.code
-                    )
-                    status = "member"
-                authorised = status in ("creator", "administrator")
-            if not authorised:
-                await self._send(
-                    chat_id,
-                    f"Non sei autorizzato ad annullare il promemoria #{reminder_id}.",
-                    topic_id,
-                )
-                return
-            if self.reminders.cancel(reminder_id, now):
-                await self._send(chat_id, f"🗑 Promemoria #{reminder_id} annullato.", topic_id)
-            else:
-                await self._send(
-                    chat_id, f"Il promemoria #{reminder_id} non è più attivo.", topic_id
-                )
             return
 
     # ------------------------------------------------------------------ risolvi
@@ -553,12 +440,12 @@ class UpdateProcessor:
             )
         if duration_token is not None:
             try:
-                duration, _ = parse_duration(
-                    f"{duration_token} x",
-                    min_minutes=self.settings.reminder_min_minutes,
-                    max_days=self.settings.reminder_max_days,
+                duration = parse_duration_value(
+                    duration_token,
+                    min_minutes=self.settings.manual_poll_min_minutes,
+                    max_days=self.settings.manual_poll_max_days,
                 )
-            except ReminderParseError as exc:
+            except DurationParseError as exc:
                 return f"❌ {exc}"
         return await self.manual_polls.start(count, duration, now)
 
@@ -725,9 +612,6 @@ class UpdateProcessor:
             open_polls = conn.execute(
                 "SELECT COUNT(*) AS n FROM polls WHERE status = 'open'"
             ).fetchone()["n"]
-            reminders = conn.execute(
-                "SELECT COUNT(*) AS n FROM reminders WHERE status = 'pending'"
-            ).fetchone()["n"]
             tournaments = conn.execute(
                 "SELECT year, status FROM tournaments ORDER BY year DESC LIMIT 3"
             ).fetchall()
@@ -744,7 +628,6 @@ class UpdateProcessor:
             f"Archiviati: {archived} · in attesa: {pending} · falliti: {failed}",
             f"Sondaggi aperti: {open_polls}",
             f"Procedure mensili in corso: {monthly_open}",
-            f"Promemoria in attesa: {reminders}",
         ]
         if tournaments:
             lines.append(

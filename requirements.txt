@@ -1,6 +1,5 @@
 # python-telegram-bot 22.8 (versione stabile testata con Python 3.11+)
 python-telegram-bot==22.8
-cryptography==51.0.1
 python-dotenv==1.2.5
 # Database dei fusi orari (necessario ad es. su Windows; innocuo su Linux)
 tzdata==2026.6

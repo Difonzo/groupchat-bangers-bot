@@ -54,22 +54,6 @@ CREATE TABLE IF NOT EXISTS reaction_counts (
         ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS reminders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER NOT NULL,
-    topic_id INTEGER,
-    owner_hmac TEXT NOT NULL,
-    text_ciphertext TEXT,
-    due_at_utc TEXT NOT NULL,
-    created_at_utc TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    attempts INTEGER NOT NULL DEFAULT 0,
-    sent_at_utc TEXT,
-    cancelled_at_utc TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, due_at_utc);
-CREATE INDEX IF NOT EXISTS idx_reminders_owner ON reminders(chat_id, owner_hmac, status);
-
 CREATE TABLE IF NOT EXISTS monthly_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     year INTEGER NOT NULL,
@@ -212,6 +196,8 @@ class Database:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.executescript(SCHEMA)
+        # Migrazione di pulizia: la funzione promemoria è stata rimossa.
+        self._conn.execute("DROP TABLE IF EXISTS reminders")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

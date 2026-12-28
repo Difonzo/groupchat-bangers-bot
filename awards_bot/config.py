@@ -1,7 +1,7 @@
 """Configurazione centralizzata tramite variabili d'ambiente.
 
-I messaggi d'errore non includono mai il valore di token o chiavi: citano
-soltanto il nome della variabile non valida.
+I messaggi d'errore non includono mai il valore del token: citano soltanto il
+nome della variabile non valida.
 """
 
 from __future__ import annotations
@@ -11,8 +11,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-from cryptography.fernet import Fernet
 
 
 class ConfigError(ValueError):
@@ -41,12 +39,9 @@ class Settings:
     monthly_vote_duration_hours: int = 24
     tournament_round_hours: int = 24
     tiebreak_vote_hours: int = 12
-    reminder_min_minutes: int = 1
-    reminder_max_days: int = 365
-    reminder_max_late_days: int = 7
+    manual_poll_min_minutes: int = 1
+    manual_poll_max_days: int = 365
     metadata_retention_months: int = 13
-    reminder_encryption_key: str = ""
-    owner_hmac_key: str = ""
     # Impostazioni aggiuntive documentate
     database_path: str = "data/awards_bot.sqlite3"
     admin_user_ids: tuple[int, ...] = ()
@@ -56,15 +51,7 @@ class Settings:
     scheduler_interval_seconds: int = 5
 
     def secret_values(self) -> tuple[str, ...]:
-        return tuple(
-            v
-            for v in (
-                self.telegram_bot_token,
-                self.reminder_encryption_key,
-                self.owner_hmac_key,
-            )
-            if v
-        )
+        return tuple(v for v in (self.telegram_bot_token,) if v)
 
 
 def _get(env: Mapping[str, str], name: str, default: str | None = None) -> str | None:
@@ -183,33 +170,21 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     tiebreak_hours = _check_range(
         "TIEBREAK_VOTE_HOURS", _parse_int(env, "TIEBREAK_VOTE_HOURS", 12), 1, 24 * 60
     )
-    reminder_min = _check_range(
-        "REMINDER_MIN_MINUTES", _parse_int(env, "REMINDER_MIN_MINUTES", 1), 1, 24 * 60
+    manual_poll_min = _check_range(
+        "MANUAL_POLL_MIN_MINUTES",
+        _parse_int(env, "MANUAL_POLL_MIN_MINUTES", 1),
+        1,
+        24 * 60,
     )
-    reminder_max_days = _check_range(
-        "REMINDER_MAX_DAYS", _parse_int(env, "REMINDER_MAX_DAYS", 365), 1, 36500
-    )
-    late_days = _check_range(
-        "REMINDER_MAX_LATE_DAYS", _parse_int(env, "REMINDER_MAX_LATE_DAYS", 7), 0, 36500
+    manual_poll_max_days = _check_range(
+        "MANUAL_POLL_MAX_DAYS",
+        _parse_int(env, "MANUAL_POLL_MAX_DAYS", 365),
+        1,
+        36500,
     )
     retention_months = _check_range(
         "METADATA_RETENTION_MONTHS", _parse_int(env, "METADATA_RETENTION_MONTHS", 13), 1, 1200
     )
-
-    encryption_key = _required(env, "REMINDER_ENCRYPTION_KEY")
-    try:
-        Fernet(encryption_key.encode("ascii"))
-    except Exception as exc:  # noqa: BLE001 - il dettaglio potrebbe contenere la chiave
-        raise ConfigError(
-            "REMINDER_ENCRYPTION_KEY non valida: serve una chiave Fernet "
-            "(generare con: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\")"
-        ) from exc
-
-    hmac_key = _required(env, "OWNER_HMAC_KEY")
-    if len(hmac_key) < 16:
-        raise ConfigError("OWNER_HMAC_KEY deve avere almeno 16 caratteri")
-    if hmac_key == encryption_key:
-        raise ConfigError("OWNER_HMAC_KEY deve essere diversa da REMINDER_ENCRYPTION_KEY")
 
     admin_ids = _parse_int_list(env, "ADMIN_USER_IDS")
     extra_finalists = _parse_choice(
@@ -245,12 +220,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         monthly_vote_duration_hours=monthly_hours,
         tournament_round_hours=round_hours,
         tiebreak_vote_hours=tiebreak_hours,
-        reminder_min_minutes=reminder_min,
-        reminder_max_days=reminder_max_days,
-        reminder_max_late_days=late_days,
+        manual_poll_min_minutes=manual_poll_min,
+        manual_poll_max_days=manual_poll_max_days,
         metadata_retention_months=retention_months,
-        reminder_encryption_key=encryption_key,
-        owner_hmac_key=hmac_key,
         database_path=db_path,
         admin_user_ids=admin_ids,
         tournament_extra_finalists=extra_finalists,

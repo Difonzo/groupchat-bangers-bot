@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from awards_bot.app_core import BotRuntime
 from awards_bot.models import GatewayError, ReactionEvent
 from awards_bot.store import get_message, total_reactions
 from awards_bot.timeutil import ensure_utc
@@ -86,6 +87,26 @@ async def test_context_does_not_cross_topics_in_reply_chain(runtime, gateway, cl
     assert gateway.forwarded_ids() == [61]
     assert outcome.complete is False
     assert any("Contesto incompleto" in t for t in gateway.channel_texts())
+
+
+async def test_separator_closes_candidate_when_context_follows(runtime, gateway, clock):
+    base = ensure_utc(clock.now)
+    await observe(runtime, 1, 70, date=base - timedelta(minutes=1))
+    await observe(runtime, 2, 71, date=base)
+    await observe(runtime, 3, 72, date=base + timedelta(minutes=1))
+    group = runtime.settings.source_group_id
+    outcome = await runtime.archive.archive_message(group, 71, "manual")
+    assert outcome.status == "archived"
+    assert gateway.forwarded_ids() == [70, 71, 72]
+    texts = gateway.channel_texts()
+    # Una linea prima del candidato e una dopo, perché segue un messaggio di contesto.
+    assert texts.count("-" * 32) == 2
+    with runtime.db.read() as conn:
+        import json as _json
+
+        row = get_message(conn, group, 71)
+        plan = _json.loads(row.archive_plan_json)
+        assert plan.get("closing_marker_sent") is True
 
 
 async def test_telegram_forward_error_for_context_continues_marked_incomplete(
@@ -207,6 +228,77 @@ async def test_nomination_prestart_message_partial_context(runtime, gateway, clo
         assert row.archive_reason == "manual"
     header = [t for t in gateway.channel_texts() if "Archivio messaggio" in t][0]
     assert "Data: 05/11/2026" in header
+
+
+async def test_nomination_retryable_leaves_no_hanging_notice(runtime, gateway, clock):
+    base = ensure_utc(clock.now)
+    group = runtime.settings.source_group_id
+    await observe(runtime, 1, 90, date=base)
+    await observe(runtime, 2, 91, date=base)
+    # Primo: errore temporaneo -> nessun messaggio provvisorio in chat.
+    gateway.fail_next("forward", 90, GatewayError("network", retryable=True))
+    await runtime.processor.handle_message(
+        make_event(
+            update_id=3,
+            chat_id=group,
+            message_id=92,
+            date=base,
+            user_id=501,
+            command_text="/nomina",
+            reply_to=90,
+            reply_target_date=base,
+        )
+    )
+    assert gateway.sent_to(group) == []
+    with runtime.db.read() as conn:
+        assert get_message(conn, group, 90).archive_state == "pending"
+    await runtime.archive.archive_pending()
+    with runtime.db.read() as conn:
+        assert get_message(conn, group, 90).archive_state == "archived"
+    assert not any("in corso" in m.text for m in gateway.sent_to(group))
+
+    # Secondo: errore definitivo -> un solo messaggio finale di errore.
+    gateway.fail_next("forward", 91, GatewayError("not_forwardable", retryable=False))
+    await runtime.processor.handle_message(
+        make_event(
+            update_id=4,
+            chat_id=group,
+            message_id=93,
+            date=base,
+            user_id=501,
+            command_text="/nomina",
+            reply_to=91,
+            reply_target_date=base,
+        )
+    )
+    replies = gateway.sent_to(group)
+    assert len(replies) == 1
+    assert "Non è stato possibile archiviare" in replies[0].text
+    assert "in corso" not in replies[0].text
+
+
+async def test_startup_archives_message_already_at_configured_threshold(
+    runtime, db, gateway, clock
+):
+    base = ensure_utc(clock.now)
+    await observe(runtime, 1, 85, date=base)
+    group = runtime.settings.source_group_id
+    for i in range(4):
+        await runtime.processor.handle_reaction(
+            ReactionEvent(10 + i, group, 85, (), ("emoji:👍",))
+        )
+    with db.read() as conn:
+        assert get_message(conn, group, 85).archive_state == "none"
+        assert total_reactions(conn, group, 85) == 4
+    # Riavvio con soglia abbassata a 4: il messaggio già a 4 reaction parte.
+    custom = replace_settings(runtime.settings, auto_forward_reactions=4)
+    restarted = BotRuntime(custom, db, gateway, clock)
+    await restarted.recover_startup()
+    with db.read() as conn:
+        row = get_message(conn, group, 85)
+        assert row.archive_state == "archived"
+        assert row.archive_reason == "auto"
+    assert gateway.forwarded_ids() == [85]
 
 
 async def test_nomination_command_without_reply(runtime, gateway, clock):

@@ -1,3 +1,3 @@
-"""Bot Telegram per il gruppo: reazioni, archivio, classifiche, torneo e promemoria."""
+"""Bot Telegram per il gruppo: reaction, archivio, classifiche, sondaggi e torneo."""
 
 __version__ = "1.0.0"

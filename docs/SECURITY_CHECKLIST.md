@@ -24,29 +24,25 @@ git ls-files | grep -Ei '(\.env$|\.db$|\.sqlite|\.sqlite3|\.pem$|\.key$|backup|c
 ## 2. Ricerca di segreti e dati reali nella working tree e nella history
 
 Cercare token BotFather, ID reali di gruppo/canale, username, nomi di
-persone, testi di messaggi e chiavi:
+persone e testi di messaggi:
 
 ```bash
-# Token Telegram tipico (numero:stringa) e nomi di variabili sensibili
-git grep -nEI '([0-9]{6,}:[A-Za-z0-9_-]{20,}|TELEGRAM_BOT_TOKEN|REMINDER_ENCRYPTION_KEY|OWNER_HMAC_KEY)'
+# Token Telegram tipico (numero:stringa) e nome della variabile sensibile
+git grep -nEI '([0-9]{6,}:[A-Za-z0-9_-]{20,}|TELEGRAM_BOT_TOKEN|SOURCE_GROUP_ID|PRIVATE_CHANNEL_ID|ADMIN_USER_IDS)'
 
 # ID Telegram realistici (es. -100 seguiti da molte cifre) fuori dai segnaposto.
 # I test usano ID sintetici che iniziano con -100: verificare che siano solo quelli.
 git grep -nE '\-100[0-9]{9,}'
 
-# Chiavi Fernet/base64 sospette in file versionati
-git grep -nE '[A-Za-z0-9_-]{43}=' -- ':!*.lock'
-
 # Controllo anche su tutta la history locale (sostituire con la history reale)
-git log -p --all | grep -nEI '([0-9]{6,}:[A-Za-z0-9_-]{20,}|TELEGRAM_BOT_TOKEN=|REMINDER_ENCRYPTION_KEY=|OWNER_HMAC_KEY=|\-100[0-9]{9,})'
+git log -p --all | grep -nEI '([0-9]{6,}:[A-Za-z0-9_-]{20,}|TELEGRAM_BOT_TOKEN=|\-100[0-9]{9,})'
 ```
 
-Se un segreto è già finito in un commit (anche rimosso in seguito):
+Se un token è già finito in un commit (anche rimosso in seguito):
 
 - [ ] considerarlo compromesso e **revocarlo subito** (vedi sotto);
 - [ ] non basta cancellarlo con un nuovo commit: va riscritta la history o
-      eliminato il repository remoto e ricreato da una copia pulita;
-- [ ] ruotare anche le altre chiavi eventualmente esposte (Fernet, HMAC).
+      eliminato il repository remoto e ricreato da una copia pulita.
 
 ## 3. Revisione del codice e dei test
 
@@ -58,11 +54,11 @@ Se un segreto è già finito in un commit (anche rimosso in seguito):
 - [ ] I log non stampano payload Telegram, testi, caption, nomi o username.
       I logger di `python-telegram-bot`, `httpx` e `httpcore` sono forzati a
       `CRITICAL`; il filtro di redazione sostituisce i segreti noti.
-- [ ] La configurazione non mostra mai token/chiavi nei messaggi d'errore
-      (solo il nome della variabile).
+- [ ] La configurazione non mostra mai il token nei messaggi d'errore (solo
+      il nome della variabile).
 - [ ] Il database contiene solo i metadati previsti (nessun testo dei
-      messaggi del gruppo, nessun ID autore reaction/votante, nessun ID
-      Telegram del creatore dei promemoria in chiaro).
+      messaggi del gruppo, nessun ID autore reaction/votante, nessun voto
+      associato a una persona).
 - [ ] I backup sono fuori dal repository e con permessi privati.
 
 ## 4. Dati e stanza di produzione
@@ -72,10 +68,10 @@ Se un segreto è già finito in un commit (anche rimosso in seguito):
 - [ ] File ambiente `/etc/telegram-awards-bot.env` con permessi `600`,
       proprietario `root:root`.
 - [ ] Backup del solo database SQLite in directory privata, con permessi
-      `600`; le chiavi (`REMINDER_ENCRYPTION_KEY`, `OWNER_HMAC_KEY`) sono
-      custodite separatamente dai backup.
+      `600`, custoditi separatamente dal file ambiente.
 - [ ] Il bot è amministratore del gruppo con i soli permessi necessari e
-      amministratore del canale privato con pubblicazione messaggi/sondaggi.
+      amministratore del canale privato con il solo permesso di pubblicazione
+      messaggi.
 - [ ] Il canale privato è accessibile solo alle persone autorizzate.
 - [ ] I membri del gruppo sono stati informati che il bot osserva i messaggi
       mentre è attivo e inoltra quelli selezionati con il contesto.
@@ -89,12 +85,7 @@ Se un segreto è già finito in un commit (anche rimosso in seguito):
 4. BotFather genera un nuovo token e invalida immediatamente il precedente.
 5. Aggiornare `TELEGRAM_BOT_TOKEN` solo nel file ambiente locale/di
    produzione, riavviare il servizio e verificare i log.
-6. Se sono state esposte anche `REMINDER_ENCRYPTION_KEY` o `OWNER_HMAC_KEY`,
-   ruotarle: per l'HMAC basta una nuova chiave (i vecchi promemoria non
-   saranno più annullabili dal creatore); per la cifratura i promemoria
-   pendenti cifrati con la vecchia chiave non saranno più decifrabili, quindi
-   ruotare preferibilmente quando non ci sono promemoria in attesa.
-7. Se il token è finito nella history Git, considerarlo compromesso anche
+6. Se il token è finito nella history Git, considerarlo compromesso anche
    dopo la revoca e ripulire la history prima di pubblicare.
 
 ## 6. Comandi di verifica finale suggeriti

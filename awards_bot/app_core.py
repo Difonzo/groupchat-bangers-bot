@@ -15,7 +15,6 @@ from .manual_polls import ManualPollService
 from .models import GatewayError
 from .monthly import MonthlyService
 from .processor import UpdateProcessor
-from .reminders import ReminderService
 from .retention import RetentionService
 from .tournament import TournamentService
 
@@ -46,7 +45,7 @@ def make_notify_admins(gateway: Gateway, settings: Settings):
 
 
 class BotRuntime:
-    """Contiene i servizi e il ciclo periodico (promemoria, archivio, job)."""
+    """Contiene i servizi e il ciclo periodico (archivio, job, retention)."""
 
     def __init__(
         self,
@@ -61,7 +60,6 @@ class BotRuntime:
         self.clock = clock
         self.notify_admins = make_notify_admins(gateway, settings)
         self.archive = ArchiveService(settings, db, gateway, clock)
-        self.reminders = ReminderService(settings, db, gateway, clock)
         self.monthly = MonthlyService(
             settings, db, gateway, self.archive, clock, self.notify_admins
         )
@@ -77,7 +75,6 @@ class BotRuntime:
             db,
             gateway,
             self.archive,
-            self.reminders,
             clock,
             monthly=self.monthly,
             tournament=self.tournament,
@@ -91,7 +88,6 @@ class BotRuntime:
         now = now or self.clock()
         async with self._tick_lock:
             steps = (
-                ("promemoria", self.reminders.send_due(now)),
                 ("archivio", self.archive.archive_pending(20)),
                 ("sondaggi_manuali", self.manual_polls.tick(now)),
                 ("mensile", self.monthly.tick(now)),
@@ -115,8 +111,14 @@ class BotRuntime:
                     logger.error("Errore retention: %s", type(exc).__name__)
 
     async def recover_startup(self) -> None:
-        self.reminders.recover_inflight()
         self.archive.recover_inflight()
+        enqueued = self.archive.enqueue_reached_thresholds(
+            self.settings.auto_forward_reactions
+        )
+        if enqueued:
+            logger.info(
+                "Messaggi già oltre soglia messi in coda all'avvio: %s", enqueued
+            )
         await self.tick()
 
     async def _run_loop(self, stop_event: asyncio.Event) -> None:

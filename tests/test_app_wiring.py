@@ -4,14 +4,15 @@ import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from cryptography.fernet import Fernet
-
 from awards_bot.bot import (
+    ADMIN_BOT_COMMANDS,
     ALLOWED_UPDATES,
+    PUBLIC_BOT_COMMANDS,
     build_message_event,
     build_poll_event,
     build_reaction_count_event,
     build_reaction_event,
+    configure_bot_commands,
     create_application,
 )
 from awards_bot.config import load_settings
@@ -128,6 +129,73 @@ def test_build_reaction_events_maps_emoji_custom_and_paid():
     assert count_event.counts == (("custom", 3), ("emoji:❤", 3), ("paid", 1))
 
 
+def test_bot_command_lists_public_two_and_admin_all_english():
+    assert [name for name, _ in PUBLIC_BOT_COMMANDS] == ["nomina", "help"]
+    assert len(ADMIN_BOT_COMMANDS) == 6
+    for name, description in PUBLIC_BOT_COMMANDS + ADMIN_BOT_COMMANDS:
+        assert name == name.lower()
+        assert description
+        # Descrizioni in inglese (niente accenti italiani tipici).
+        assert all(ord(ch) < 128 for ch in description)
+    assert {name for name, _ in ADMIN_BOT_COMMANDS} == {
+        "nomina",
+        "help",
+        "stato",
+        "votazioni",
+        "risolvi",
+        "sondaggio",
+    }
+
+
+async def test_configure_bot_commands_sets_public_and_admin_scopes(settings):
+    class FakeBot:
+        def __init__(self):
+            self.calls = []
+
+        async def set_my_commands(self, commands, scope=None):
+            self.calls.append((scope, [c.command for c in commands]))
+
+    bot = FakeBot()
+    await configure_bot_commands(bot, settings)
+    # default pubblico + chat privata admin + gruppo per admin (2 admin nei settings di test)
+    assert len(bot.calls) == 1 + 2 * len(settings.admin_user_ids)
+    default_scope, default_cmds = bot.calls[0]
+    assert type(default_scope).__name__ == "BotCommandScopeDefault"
+    assert default_cmds == ["nomina", "help"]
+    for scope, cmds in bot.calls[1:]:
+        assert cmds == ["nomina", "help", "stato", "votazioni", "risolvi", "sondaggio"]
+        assert type(scope).__name__ in ("BotCommandScopeChat", "BotCommandScopeChatMember")
+
+
+async def test_help_alias_responds_in_english(runtime, gateway, clock):
+    group = runtime.settings.source_group_id
+    await runtime.processor.handle_message(
+        make_event(
+            update_id=1,
+            chat_id=group,
+            message_id=10,
+            date=clock.now,
+            user_id=501,
+            command_text="/help",
+        )
+    )
+    reply = gateway.sent_to(group)[-1].text
+    assert "Available commands" in reply
+    assert "/nomina" in reply
+    # Anche un utente normale in privato può usare /help.
+    await runtime.processor.handle_message(
+        make_event(
+            update_id=2,
+            chat_id=501,
+            message_id=11,
+            date=clock.now,
+            user_id=501,
+            command_text="/help",
+        )
+    )
+    assert "Available commands" in gateway.sent_to(501)[-1].text
+
+
 def test_build_poll_event():
     update = SimpleNamespace(
         update_id=9,
@@ -166,7 +234,7 @@ async def test_privacy_database_and_logs_do_not_contain_text_or_user_ids(
             topic_id=None,
         )
     )
-    # Comando con testo segreto (transitorio, solo per il promemoria).
+    # Comando con testo contenente il segreto: transitorio, mai persistito.
     await runtime.processor.handle_message(
         make_event(
             update_id=2,
@@ -174,7 +242,7 @@ async def test_privacy_database_and_logs_do_not_contain_text_or_user_ids(
             message_id=11,
             date=clock.now,
             user_id=user_id,
-            command_text=f"/ricorda 1h {secret}",
+            command_text=f"/sondaggio {secret}",
         )
     )
     # Archivia il messaggio normale.
@@ -195,30 +263,9 @@ async def test_privacy_database_and_logs_do_not_contain_text_or_user_ids(
     dump = "\n".join(dump_parts)
     assert secret not in dump
     assert str(user_id) not in dump
-    assert runtime.settings.owner_hmac_key not in dump
     assert runtime.settings.telegram_bot_token not in dump
-    assert runtime.settings.reminder_encryption_key not in dump
     assert secret not in caplog.text
     assert str(user_id) not in caplog.text
-
-
-async def test_runtime_tick_sends_due_reminders(runtime, gateway, clock):
-    group = runtime.settings.source_group_id
-    await runtime.processor.handle_message(
-        make_event(
-            update_id=1,
-            chat_id=group,
-            message_id=10,
-            date=clock.now,
-            user_id=501,
-            command_text="/ricorda 5m tick",
-        )
-    )
-    before = len(gateway.sent_to(group))
-    clock.advance(minutes=5)
-    await runtime.tick(clock.now)
-    messages = gateway.sent_to(group)[before:]
-    assert any("Promemoria: tick" in m.text for m in messages)
 
 
 async def test_startup_recovers_inflight_archive_without_duplicate_header(

@@ -32,7 +32,6 @@ NON_TERMINAL_MONTHLY_STATUSES = (
 class CleanupReport:
     messages_deleted: int = 0
     processed_updates_deleted: int = 0
-    reminders_deleted: int = 0
     polls_deleted: int = 0
     monthly_runs_deleted: int = 0
     tournaments_deleted: int = 0
@@ -144,16 +143,6 @@ class RetentionService:
 
             cur = conn.execute(
                 """
-                DELETE FROM reminders
-                WHERE status IN ('sent', 'cancelled', 'expired', 'failed')
-                  AND COALESCE(sent_at_utc, cancelled_at_utc, due_at_utc) < ?
-                """,
-                (cutoff_iso,),
-            )
-            reminders_deleted = cur.rowcount
-
-            cur = conn.execute(
-                """
                 DELETE FROM polls
                 WHERE status IN ('closed', 'error') AND close_at_utc < ?
                 """,
@@ -207,10 +196,9 @@ class RetentionService:
             manual_polls_deleted = cur.rowcount
 
         logger.info(
-            "Pulizia retention completata: messaggi=%s update=%s promemoria=%s sondaggi=%s run=%s tornei=%s manuali=%s",
+            "Pulizia retention completata: messaggi=%s update=%s sondaggi=%s run=%s tornei=%s manuali=%s",
             messages_deleted,
             processed_deleted,
-            reminders_deleted,
             polls_deleted,
             runs_deleted,
             tournaments_deleted,
@@ -219,7 +207,6 @@ class RetentionService:
         return CleanupReport(
             messages_deleted=messages_deleted,
             processed_updates_deleted=processed_deleted,
-            reminders_deleted=reminders_deleted,
             polls_deleted=polls_deleted,
             monthly_runs_deleted=runs_deleted,
             tournaments_deleted=tournaments_deleted,
