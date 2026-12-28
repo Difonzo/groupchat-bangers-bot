@@ -26,9 +26,7 @@ from .polls import (
 )
 from .store import total_reactions
 from .timeutil import (
-    ITALIAN_MONTHS,
     ensure_utc,
-    format_local,
     from_iso,
     to_iso,
 )
@@ -436,7 +434,7 @@ class TournamentService:
                             to_iso(now),
                         ),
                     )
-        logger.info("Torneo annuale %s creato (partecipanti=%s)", year, n)
+        logger.info("Torneo annuale creato (partecipanti=%s)", n)
         if not_held:
             await self._post_not_held(year, n)
         else:

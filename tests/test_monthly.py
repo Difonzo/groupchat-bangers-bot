@@ -4,9 +4,9 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from awards_bot.app_core import BotRuntime
-from awards_bot.models import GatewayError, PollEvent
+from awards_bot.models import GatewayError
 from awards_bot.polls import get_poll_by_poll_id
-from awards_bot.timeutil import from_iso, to_iso
+from awards_bot.timeutil import from_iso
 
 from conftest import make_event
 

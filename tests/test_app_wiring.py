@@ -167,6 +167,22 @@ async def test_configure_bot_commands_sets_public_and_admin_scopes(settings):
         assert type(scope).__name__ in ("BotCommandScopeChat", "BotCommandScopeChatMember")
 
 
+async def test_configure_bot_commands_survives_failures(settings):
+    class FailingBot:
+        def __init__(self):
+            self.calls = 0
+
+        async def set_my_commands(self, commands, scope=None):
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("boom")
+
+    bot = FailingBot()
+    await configure_bot_commands(bot, settings)
+    # Tenta default + scope admin senza propagare l'eccezione.
+    assert bot.calls == 1 + 2 * len(settings.admin_user_ids)
+
+
 async def test_help_alias_responds_in_english(runtime, gateway, clock):
     group = runtime.settings.source_group_id
     await runtime.processor.handle_message(

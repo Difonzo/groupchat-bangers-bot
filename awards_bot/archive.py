@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable
@@ -32,7 +31,8 @@ from .timeutil import to_iso
 
 logger = logging.getLogger(__name__)
 
-HEADER_MARKER = "-" * 32
+SEPARATOR_LINE = "-" * 32
+SEPARATOR_HALF = "-" * 16
 INCOMPLETE_NOTE = "⚠️ Contesto incompleto: alcuni messaggi non sono stati inoltrati."
 
 
@@ -40,7 +40,6 @@ INCOMPLETE_NOTE = "⚠️ Contesto incompleto: alcuni messaggi non sono stati in
 class ArchiveOutcome:
     status: str  # archived | already | pending | failed | in_progress
     complete: bool | None = None
-    archived_now: bool = False
 
 
 class ArchiveService:
@@ -57,7 +56,9 @@ class ArchiveService:
         self.clock = clock
 
     # ------------------------------------------------------------------ utils
-    def _record_header(self, chat_id: int, message_id: int, channel_msg_id: int) -> None:
+    def _record_opening_separator(
+        self, chat_id: int, message_id: int, channel_msg_id: int
+    ) -> None:
         """Registra il post di apertura del blocco (usato nei link all'archivio)."""
         with self.db.transaction() as conn:
             update_archive_fields(
@@ -117,9 +118,10 @@ class ArchiveService:
     def recover_inflight(self) -> int:
         """Al riavvio riprende le archiviazioni interrotte da un crash.
 
-        I passi già registrati (intestazione, marcatore, inoltri) non vengono
-        ripetuti; resta un caso ambiguo se il processo muore tra l'invio di un
-        messaggio a Telegram e la registrazione del relativo ID.
+        I passi già registrati (linea di apertura, piano di contesto, inoltri
+        parziali) non vengono ripetuti; resta un caso ambiguo se il processo
+        muore tra l'invio di un messaggio a Telegram e la registrazione del
+        relativo ID.
         """
         with self.db.transaction() as conn:
             cur = conn.execute(
@@ -178,7 +180,6 @@ class ArchiveService:
                 return ArchiveOutcome(
                     status="already",
                     complete=bool(row.archive_context_complete),
-                    archived_now=False,
                 )
             if row.archive_state == "sending":
                 return ArchiveOutcome(status="in_progress")
@@ -289,7 +290,7 @@ class ArchiveService:
                 chat_id, candidate_orig_id, thread_id=row.topic_id
             )
             opening_text = (
-                f'<a href="{target_link}">{HEADER_MARKER} 🔗 Apri nel gruppo</a>'
+                f'{SEPARATOR_HALF} <a href="{target_link}">🔗 Apri nel gruppo</a> {SEPARATOR_HALF}'
             )
             try:
                 header_id = await self.gateway.send_message(
@@ -300,7 +301,7 @@ class ArchiveService:
                 if exc.retryable:
                     return ArchiveOutcome(status="pending")
                 return ArchiveOutcome(status="failed")
-            self._record_header(chat_id, message_id, header_id)
+            self._record_opening_separator(chat_id, message_id, header_id)
 
         # 2. Messaggi di contesto e candidato, in ordine cronologico
         items = plan.get("items", [])
@@ -318,8 +319,7 @@ class ArchiveService:
                 )
             except GatewayError as exc:
                 logger.warning(
-                    "Inoltro non riuscito: messaggio=%s codice=%s",
-                    orig_id,
+                    "Inoltro non riuscito: codice=%s",
                     exc.code,
                 )
                 if exc.retryable:
@@ -357,7 +357,7 @@ class ArchiveService:
         # 4. Linea di chiusura del blocco (separatore verso l'archivio successivo)
         if not plan.get("closing_marker_sent"):
             try:
-                await self.gateway.send_message(channel_id, HEADER_MARKER)
+                await self.gateway.send_message(channel_id, SEPARATOR_LINE)
             except GatewayError as exc:
                 logger.warning(
                     "Invio separatore di chiusura fallito: codice=%s", exc.code
@@ -365,9 +365,10 @@ class ArchiveService:
                 if exc.retryable:
                     self._mark_retryable(chat_id, message_id, exc.code)
                     return ArchiveOutcome(status="pending")
-            else:
-                plan["closing_marker_sent"] = True
-                self._save_plan(chat_id, message_id, plan)
+                self._mark_failed(chat_id, message_id, exc.code)
+                return ArchiveOutcome(status="failed")
+            plan["closing_marker_sent"] = True
+            self._save_plan(chat_id, message_id, plan)
 
         # 5. Finalizzazione
         final_iso = to_iso(self.clock())
@@ -388,7 +389,7 @@ class ArchiveService:
                 archive_plan_json=json.dumps(plan),
                 archive_error_code=None,
             )
-        return ArchiveOutcome(status="archived", complete=not incomplete, archived_now=True)
+        return ArchiveOutcome(status="archived", complete=not incomplete)
 
     def _handle_gateway_error(
         self, chat_id: int, message_id: int, exc: GatewayError, stage: str

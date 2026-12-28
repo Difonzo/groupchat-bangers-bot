@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 
 from awards_bot.app_core import BotRuntime
@@ -102,8 +103,11 @@ async def test_archive_block_is_delimited_by_two_separators(runtime, gateway, cl
     # Una linea apre il blocco (cliccabile), una lo chiude; niente intestazione.
     lines = dash_lines(texts)
     assert len(lines) == 2
-    assert "Apri nel gruppo" in lines[0]
-    assert "https://t.me/c/1111111111/71" in lines[0]
+    assert lines[0] == (
+        "-" * 16
+        + ' <a href="https://t.me/c/1111111111/71">🔗 Apri nel gruppo</a> '
+        + "-" * 16
+    )
     assert lines[1] == "-" * 32
     assert not any("Archivio messaggio" in t for t in texts)
     with runtime.db.read() as conn:
@@ -114,6 +118,87 @@ async def test_archive_block_is_delimited_by_two_separators(runtime, gateway, cl
         assert plan.get("closing_marker_sent") is True
         # Il riferimento all'archivio punta alla linea di apertura.
         assert row.archive_header_id is not None
+    # Ordine reale delle chiamate: apertura -> inoltri -> chiusura.
+    tail = gateway.calls[-5:]
+    assert tail == [
+        ("send_message", runtime.settings.private_channel_id),
+        ("forward_message", 70),
+        ("forward_message", 71),
+        ("forward_message", 72),
+        ("send_message", runtime.settings.private_channel_id),
+    ]
+
+
+async def test_failed_archive_resumes_same_block_without_duplicate_opening(
+    runtime, gateway, clock
+):
+    base = ensure_utc(clock.now)
+    group = runtime.settings.source_group_id
+    await observe(runtime, 1, 95, date=base)
+    gateway.fail_next("forward", 95, GatewayError("not_forwardable", retryable=False))
+    outcome = await runtime.archive.archive_message(group, 95, "manual")
+    assert outcome.status == "failed"
+    with runtime.db.read() as conn:
+        row = get_message(conn, group, 95)
+        assert row.archive_state == "failed"
+        assert row.archive_header_id is not None
+    assert len(dash_lines(gateway.channel_texts())) == 1
+    # Secondo tentativo (es. /nomina): riusa la linea di apertura già inviata.
+    outcome2 = await runtime.archive.archive_message(group, 95, "manual")
+    assert outcome2.status == "archived"
+    assert gateway.forwarded_ids() == [95]
+    texts = gateway.channel_texts()
+    assert len(dash_lines(texts)) == 2
+    assert len([t for t in texts if "Apri nel gruppo" in t]) == 1
+    with runtime.db.read() as conn:
+        row = get_message(conn, group, 95)
+        assert row.archive_state == "archived"
+
+
+async def test_closing_separator_failure_marks_failed_and_can_resume(
+    runtime, gateway, clock
+):
+    base = ensure_utc(clock.now)
+    group = runtime.settings.source_group_id
+    await observe(runtime, 1, 96, date=base)
+    original_send = gateway.send_message
+    state = {"calls": 0}
+
+    async def flaky_send(chat_id, text, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 2:
+            raise GatewayError("bad_request", retryable=False)
+        return await original_send(chat_id, text, **kwargs)
+
+    gateway.send_message = flaky_send
+    try:
+        outcome = await runtime.archive.archive_message(group, 96, "manual")
+    finally:
+        gateway.send_message = original_send
+    assert outcome.status == "failed"
+    with runtime.db.read() as conn:
+        row = get_message(conn, group, 96)
+        assert row.archive_state == "failed"
+        assert row.archive_error_code == "bad_request"
+        assert 96 in row.posts
+    assert len(dash_lines(gateway.channel_texts())) == 1  # manca la chiusura
+    outcome2 = await runtime.archive.archive_message(group, 96, "manual")
+    assert outcome2.status == "archived"
+    assert gateway.forwarded_ids() == [96]  # non reinoltra il candidato
+    assert len(dash_lines(gateway.channel_texts())) == 2
+
+
+async def test_failure_logs_do_not_include_message_id(runtime, gateway, clock, caplog):
+    caplog.set_level(logging.WARNING)
+    group = runtime.settings.source_group_id
+    await observe(runtime, 1, 987654321, date=ensure_utc(clock.now))
+    gateway.fail_next(
+        "forward", 987654321, GatewayError("not_forwardable", retryable=False)
+    )
+    outcome = await runtime.archive.archive_message(group, 987654321, "manual")
+    assert outcome.status == "failed"
+    assert "987654321" not in caplog.text
+    assert "not_forwardable" in caplog.text
 
 
 async def test_telegram_forward_error_for_context_continues_marked_incomplete(

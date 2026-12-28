@@ -27,7 +27,6 @@ from .ranking import load_month_candidates, select_shortlist
 from .timeutil import (
     ITALIAN_MONTHS,
     ensure_utc,
-    format_local,
     from_iso,
     month_bounds_utc,
     previous_month,
@@ -156,7 +155,7 @@ class MonthlyService:
                 (year, month, json.dumps(data), to_iso(now), to_iso(now)),
             )
             run_id = int(cur.lastrowid)
-        logger.info("Job mensile creato per %04d-%02d", year, month)
+        logger.info("Job mensile creato")
         return run_id
 
     # ---------------------------------------------------------------- progress
@@ -421,7 +420,7 @@ class MonthlyService:
                 """,
                 (sent.poll_id, sent.message_id, to_iso(now), run_id),
             )
-        logger.info("Sondaggio mensile creato per run=%s", run_id)
+        logger.info("Sondaggio mensile creato")
 
     # ------------------------------------------------------------- tiebreak
     async def _create_tiebreak(self, run_id: int, now: datetime) -> None:

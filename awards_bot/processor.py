@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Callable
@@ -40,7 +39,6 @@ from .polls import (
     get_counts,
     get_options,
     get_poll_by_poll_id,
-    get_poll,
     list_open_polls,
     list_recent_closed_polls,
     update_poll_snapshot,
@@ -60,8 +58,7 @@ from .tournament import TournamentService
 
 logger = logging.getLogger(__name__)
 
-ADMIN_PRIVATE_COMMANDS = ("stato", "votazioni", "aiuto", "risolvi", "sondaggio")
-ADMIN_GROUP_COMMANDS = ("stato", "votazioni", "risolvi", "sondaggio")
+ADMIN_PRIVATE_COMMANDS = ("stato", "votazioni", "risolvi", "sondaggio")
 HELP_TEXT = (
     "Available commands:\n"
     "/nomina (reply to a message) — archive it in the private channel\n"
@@ -71,16 +68,31 @@ HELP_TEXT = (
 )
 
 
-def parse_command(text: str) -> tuple[str, str] | None:
+def parse_command(
+    text: str, bot_username: str | None = None
+) -> tuple[str, str] | None:
+    """Interpreta un comando; se ha @username deve essere quello di questo bot.
+
+    Senza username noto, i comandi con @ vengono ignorati per non eseguire
+    comandi destinati ad altri bot presenti nel gruppo.
+    """
     stripped = text.strip()
     if not stripped.startswith("/"):
         return None
     parts = stripped.split(None, 1)
     if not parts:
         return None
-    command = parts[0][1:].split("@", 1)[0].lower()
+    token = parts[0][1:]
+    if "@" in token:
+        command, target = token.split("@", 1)
+        if not bot_username or target.lower() != bot_username.lower():
+            return None
+    else:
+        command = token
+    if not command:
+        return None
     args = parts[1] if len(parts) > 1 else ""
-    return command, args
+    return command.lower(), args
 
 
 @dataclass
@@ -111,6 +123,10 @@ class UpdateProcessor:
         self.tournament = tournament
         self.manual_polls = manual_polls
         self.tz = ZoneInfo(settings.timezone)
+        self.bot_username: str | None = None
+
+    def set_bot_username(self, username: str | None) -> None:
+        self.bot_username = username
 
     # =================================================================== messages
     async def handle_message(self, event: MessageEvent) -> None:
@@ -130,7 +146,7 @@ class UpdateProcessor:
                     and event.user_id is not None
                     and event.command_text
                 ):
-                    parsed = parse_command(event.command_text)
+                    parsed = parse_command(event.command_text, self.bot_username)
                     if parsed is not None:
                         cmd, args = parsed
                         if cmd in ("help", "aiuto"):
@@ -141,7 +157,7 @@ class UpdateProcessor:
             elif event.is_bot or event.user_id is None:
                 pass
             elif event.command_text is not None:
-                parsed = parse_command(event.command_text)
+                parsed = parse_command(event.command_text, self.bot_username)
                 if parsed is not None:
                     cmd, args = parsed
                     if cmd == "nomina":

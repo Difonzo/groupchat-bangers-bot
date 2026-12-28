@@ -80,6 +80,8 @@ def test_removed_reminder_variables_are_not_required(base_env):
         ("SOURCE_GROUP_ID", "12345"),
         ("PRIVATE_CHANNEL_ID", "-1001111111111"),
         ("ADMIN_USER_IDS", "9001,abc"),
+        ("ADMIN_USER_IDS", "0"),
+        ("ADMIN_USER_IDS", "-100123"),
     ],
 )
 def test_invalid_values(base_env, name, value):

@@ -102,13 +102,6 @@ def mark_update_processed(conn: sqlite3.Connection, update_id: int, now_iso: str
     return cur.rowcount == 1
 
 
-def is_update_processed(conn: sqlite3.Connection, update_id: int) -> bool:
-    row = conn.execute(
-        "SELECT 1 FROM processed_updates WHERE update_id = ?", (update_id,)
-    ).fetchone()
-    return row is not None
-
-
 def get_message(
     conn: sqlite3.Connection, chat_id: int, message_id: int
 ) -> MessageRecord | None:
@@ -331,7 +324,7 @@ def request_archive(
         return state
     if state == "archived" or state == "sending":
         return state
-    if state == "none" or (state == "failed" and allow_failed):
+    if state == "none":
         conn.execute(
             """
             UPDATE messages
@@ -341,6 +334,20 @@ def request_archive(
                 archive_marker_id = NULL, archive_candidate_id = NULL,
                 archive_posts_json = NULL, archive_context_complete = NULL,
                 archive_started_at = NULL, archived_at = NULL
+            WHERE chat_id = ? AND message_id = ?
+            """,
+            (reason, now_iso, chat_id, message_id),
+        )
+        return "pending"
+    if state == "failed" and allow_failed:
+        # Conserva i passi già pubblicati nel canale (linea di apertura,
+        # piano di contesto, inoltri parziali) per riprendere senza duplicati.
+        conn.execute(
+            """
+            UPDATE messages
+            SET archive_state = 'pending', archive_reason = ?,
+                archive_requested_at = ?, archive_error_code = NULL,
+                archived_at = NULL
             WHERE chat_id = ? AND message_id = ?
             """,
             (reason, now_iso, chat_id, message_id),

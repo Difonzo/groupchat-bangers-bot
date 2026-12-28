@@ -4,7 +4,6 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from awards_bot.app_core import BotRuntime
-from awards_bot.models import GatewayError
 from awards_bot.timeutil import from_iso
 
 from conftest import make_event, replace_settings

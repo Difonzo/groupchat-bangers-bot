@@ -14,20 +14,6 @@ from .timeutil import add_months, to_iso
 
 logger = logging.getLogger(__name__)
 
-OPEN_TOURNAMENT_STATUSES = ("active", "awaiting_admin")
-NON_TERMINAL_MONTHLY_STATUSES = (
-    "building",
-    "publishing",
-    "creating_poll",
-    "poll_open",
-    "tiebreak_pending",
-    "creating_tiebreak",
-    "tiebreak_open",
-    "awaiting_admin",
-    "no_poll",  # verrà gestita sotto: no_poll è terminale ma innocuo
-)
-
-
 @dataclass(frozen=True)
 class CleanupReport:
     messages_deleted: int = 0
@@ -141,14 +127,43 @@ class RetentionService:
             )
             processed_deleted = cur.rowcount
 
-            cur = conn.execute(
+            protected_poll_rows = conn.execute(
                 """
-                DELETE FROM polls
+                SELECT p.id FROM polls p
+                WHERE (p.kind IN ('monthly', 'monthly_tiebreak')
+                       AND p.ref_id IN (
+                           SELECT id FROM monthly_runs
+                           WHERE status NOT IN ('resolved', 'no_poll', 'failed')
+                       ))
+                   OR (p.kind IN ('tournament', 'tournament_tiebreak')
+                       AND p.ref_id IN (
+                           SELECT m.id FROM tournament_matches m
+                           JOIN tournaments t ON t.id = m.tournament_id
+                           WHERE t.status IN ('active', 'awaiting_admin')
+                             AND m.status NOT IN ('completed', 'bye')
+                       ))
+                   OR (p.kind IN ('manual', 'manual_tiebreak')
+                       AND p.ref_id IN (
+                           SELECT id FROM manual_polls
+                           WHERE status NOT IN ('resolved', 'failed')
+                       ))
+                """
+            ).fetchall()
+            protected_polls = {int(r["id"]) for r in protected_poll_rows}
+            old_poll_rows = conn.execute(
+                """
+                SELECT id FROM polls
                 WHERE status IN ('closed', 'error') AND close_at_utc < ?
                 """,
                 (cutoff_iso,),
-            )
-            polls_deleted = cur.rowcount
+            ).fetchall()
+            polls_deleted = 0
+            for poll_row in old_poll_rows:
+                poll_row_id = int(poll_row["id"])
+                if poll_row_id in protected_polls:
+                    continue
+                conn.execute("DELETE FROM polls WHERE id = ?", (poll_row_id,))
+                polls_deleted += 1
 
             # Risultati mensili conclusi e non più necessari a tornei aperti.
             old_runs = conn.execute(

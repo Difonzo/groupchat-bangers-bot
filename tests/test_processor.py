@@ -1,15 +1,13 @@
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime, timedelta, timezone
-
-import pytest
 
 from awards_bot.models import PollEvent, ReactionCountEvent, ReactionEvent
 from awards_bot.polls import get_poll_by_poll_id, insert_poll
 from awards_bot.models import SentPoll
+from awards_bot.processor import parse_command
 from awards_bot.store import get_message, total_reactions
-from awards_bot.timeutil import ensure_utc, to_iso
+from awards_bot.timeutil import to_iso
 
 from conftest import dash_lines, make_event
 
@@ -63,10 +61,12 @@ async def test_individual_reactions_threshold_archive_once(runtime, gateway, clo
     texts = gateway.channel_texts()
     lines = dash_lines(texts)
     assert len(lines) == 2
-    # Apertura: link cliccabile al messaggio originale nel gruppo.
-    assert "Apri nel gruppo" in lines[0]
-    assert "🔗" in lines[0]
-    assert "https://t.me/c/1111111111/100" in lines[0]
+    # Apertura: trattini a sinistra/destra, link solo sulla scritta centrale.
+    assert lines[0] == (
+        "-" * 16
+        + ' <a href="https://t.me/c/1111111111/100">🔗 Apri nel gruppo</a> '
+        + "-" * 16
+    )
     opening_message = next(
         m for m in gateway.sent_to(runtime.settings.private_channel_id)
         if "Apri nel gruppo" in m.text
@@ -266,9 +266,6 @@ async def test_reply_to_unknown_parent_creates_placeholder(runtime, clock):
 
 
 async def test_poll_update_updates_aggregate_counts(runtime, gateway, clock):
-    from awards_bot.polls import update_poll_snapshot
-    from awards_bot.models import PollSnapshot
-
     sent = SentPoll(poll_id="poll-x", message_id=777)
     with runtime.db.transaction() as conn:
         insert_poll(
@@ -305,6 +302,40 @@ async def test_poll_update_updates_aggregate_counts(runtime, gateway, clock):
     with runtime.db.read() as conn:
         row = get_poll_by_poll_id(conn, "poll-x")
         assert row["total_voters"] == 7
+
+
+async def test_commands_with_other_bot_username_are_ignored(runtime, gateway, clock):
+    assert parse_command("/help", "MyBot") == ("help", "")
+    assert parse_command("/help@MyBot", "MyBot") == ("help", "")
+    assert parse_command("/help@mybot", "MyBot") == ("help", "")
+    assert parse_command("/help@OtherBot", "MyBot") is None
+    # Senza username del bot noto, i comandi con @ vengono ignorati.
+    assert parse_command("/help@MyBot", None) is None
+
+    group = runtime.settings.source_group_id
+    runtime.processor.set_bot_username("MyBot")
+    await runtime.processor.handle_message(
+        make_event(
+            update_id=1,
+            chat_id=group,
+            message_id=10,
+            date=clock.now,
+            user_id=501,
+            command_text="/help@OtherBot",
+        )
+    )
+    assert gateway.sent_to(group) == []
+    await runtime.processor.handle_message(
+        make_event(
+            update_id=2,
+            chat_id=group,
+            message_id=11,
+            date=clock.now,
+            user_id=501,
+            command_text="/help@MyBot",
+        )
+    )
+    assert "Available commands" in gateway.sent_to(group)[-1].text
 
 
 async def test_admin_commands_restricted_and_no_secrets(runtime, gateway, clock):

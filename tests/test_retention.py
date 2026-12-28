@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from awards_bot.retention import RetentionService
-
 UTC = timezone.utc
 GROUP = -1001111111111
 
@@ -31,6 +29,64 @@ def insert_message(db, message_id, date_iso, *, archived=False, archive_reason=N
             "INSERT INTO reaction_counts (chat_id, message_id, emoji_key, count) VALUES (?, ?, 'emoji:❤', 2)",
             (GROUP, message_id),
         )
+
+
+def test_retention_manual_polls_and_protected_polls(runtime):
+    now = datetime(2027, 12, 15, 12, 0, tzinfo=UTC)
+    old_iso = "2026-10-01T12:00:00+00:00"
+    with runtime.db.transaction() as conn:
+        # Sondaggio manuale concluso vecchio (da eliminare) e in attesa (da tenere).
+        conn.execute(
+            """
+            INSERT INTO manual_polls
+                (id, status, question, duration_seconds, options_json,
+                 created_at_utc, updated_at_utc, finalized_at_utc)
+            VALUES (1, 'resolved', 'vecchio', 60, '[]', ?, ?, ?)
+            """,
+            (old_iso, old_iso, old_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO manual_polls
+                (id, status, question, duration_seconds, options_json,
+                 created_at_utc, updated_at_utc)
+            VALUES (2, 'awaiting_admin', 'aperto', 60, '[]', ?, ?)
+            """,
+            (old_iso, old_iso),
+        )
+        # Poll chiuso vecchio non protetto e poll chiuso vecchio protetto da run aperto.
+        conn.execute(
+            """
+            INSERT INTO polls
+                (id, poll_id, chat_id, message_id, kind, ref_id, question,
+                 options_json, created_at_utc, close_at_utc, status)
+            VALUES (10, 'p-old', -1001, 1, 'manual', 1, 'q', '[]', ?, ?, 'closed')
+            """,
+            (old_iso, old_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO monthly_runs
+                (id, year, month, status, shortlist_json, created_at_utc, updated_at_utc)
+            VALUES (5, 2027, 9, 'poll_open', '[]', ?, ?)
+            """,
+            (old_iso, old_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO polls
+                (id, poll_id, chat_id, message_id, kind, ref_id, question,
+                 options_json, created_at_utc, close_at_utc, status)
+            VALUES (11, 'p-protected', -1001, 2, 'monthly', 5, 'q', '[]', ?, ?, 'closed')
+            """,
+            (old_iso, old_iso),
+        )
+    runtime.retention.cleanup(now)
+    with runtime.db.read() as conn:
+        manual_ids = {r["id"] for r in conn.execute("SELECT id FROM manual_polls").fetchall()}
+        poll_ids = {r["id"] for r in conn.execute("SELECT id FROM polls").fetchall()}
+    assert manual_ids == {2}
+    assert poll_ids == {11}
 
 
 def test_retention_deletes_old_metadata_but_preserves_open_tournament_and_runs(runtime):

@@ -37,10 +37,6 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
-def from_unix(ts: int | float) -> datetime:
-    return datetime.fromtimestamp(ts, UTC)
-
-
 def to_iso(dt: datetime) -> str:
     return ensure_utc(dt).isoformat(timespec="seconds")
 
@@ -73,15 +69,6 @@ def previous_month(year: int, month: int) -> tuple[int, int]:
     if month == 1:
         return year - 1, 12
     return year, month - 1
-
-
-def local_year_month(dt: datetime, tz: ZoneInfo) -> tuple[int, int]:
-    local = ensure_utc(dt).astimezone(tz)
-    return local.year, local.month
-
-
-def local_date_iso(dt: datetime, tz: ZoneInfo) -> str:
-    return ensure_utc(dt).astimezone(tz).strftime("%d/%m")
 
 
 def next_power_of_two(n: int) -> int:

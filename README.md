@@ -9,7 +9,7 @@ ufficiale, long polling.
 
 - **Archivio automatico**: quando un messaggio raggiunge `AUTO_FORWARD_REACTIONS` reaction totali viene inoltrato una sola volta nel canale privato. Se scende sotto soglia resta archiviato. All'avvio i messaggi già oltre soglia vengono messi in coda.
 - **Contesto**: fino a `CONTEXT_MESSAGES_BEFORE`/`AFTER` messaggi vicini nello stesso topic entro `CONTEXT_WINDOW_MINUTES`, più la catena dei reply (max `MAX_REPLY_CHAIN_DEPTH`), in ordine cronologico.
-- **Formato nel canale**: ogni archivio è un blocco delimitato da due linee di trattini. La linea di apertura è cliccabile (`-------------------------------- 🔗 Apri nel gruppo`) e apre il messaggio originale nel gruppo; la chiusura è `--------------------------------`. Se un messaggio non è inoltraibile compare `⚠️ Contesto incompleto`. Il link funziona solo per chi è membro del gruppo.
+- **Formato nel canale**: ogni archivio è un blocco delimitato da due linee di trattini. La linea di apertura ha i trattini spezzati al centro da un link solo sulla scritta `🔗 Apri nel gruppo` (`---------------- <a>🔗 Apri nel gruppo</a> ----------------`) che apre il messaggio originale nel gruppo; la chiusura è `--------------------------------`. Se un messaggio non è inoltraibile compare `⚠️ Contesto incompleto`. Il link funziona solo per chi è membro del gruppo.
 - **Nomina manuale**: `/nomina` come risposta a un messaggio lo archivia anche sotto soglia.
 - **Classifica mensile**: mese di calendario in `Europe/Rome`; ordina per reaction ↓, risposte dirette ↓, data e `message_id` ↑. Shortlist fino a `MONTHLY_SHORTLIST_SIZE` (max 10): prima gli archiviati, poi i migliori non archiviati con 4, 3, 2 e infine 1 reaction (zero reaction esclusi salvo nomina manuale). Con meno di 2 candidati nessun sondaggio.
 - **Sondaggio mensile**: anonimo, scelta singola, revoto consentito, durata `MONTHLY_VOTE_DURATION_HOURS`. Parità → spareggio anonimo; se persiste, avviso agli admin e `/risolvi`.
@@ -54,7 +54,7 @@ python -m awards_bot
 
 Su Linux/macOS: `python3 -m venv .venv`, `source .venv/bin/activate`, stessi comandi. `.env` è ignorato da Git.
 
-Per produzione: copia i file sul server, installa `requirements.txt` in una `.venv`, metti le variabili in `/etc/telegram-awards-bot.env` (`600`) e usa `deploy/telegram-awards-bot.service`; tieni il database fuori dal repository (es. `/var/lib/telegram-awards-bot/awards_bot.sqlite3`). Backup: `sqlite3 <db> ".backup <file>"` in directory privata.
+Per produzione: copia i file sul server, installa `requirements.txt` in una `.venv`, metti le variabili in `/etc/telegram-awards-bot.env` (`600`) e usa `deploy/telegram-awards-bot.service`; tieni il database fuori dal repository (es. `/var/lib/telegram-awards-bot/awards_bot.sqlite3`). Backup: `sqlite3 /percorso/awards_bot.sqlite3 ".backup /percorso/backup.sqlite3"` in directory privata.
 
 ## Configurazione
 
@@ -74,7 +74,7 @@ Le modifiche al `.env` richiedono il riavvio del bot. Se manca una variabile obb
 ## Configurazione Telegram
 
 1. **BotFather**: `/newbot`, copia il token solo nel `.env`.
-2. **Gruppo**: meglio supergruppo; aggiungi il bot come **amministratore senza permessi extra** (basta lo stato admin per ricevere messaggi e reaction; nessuna gestione membri/cancellazione).
+2. **Gruppo**: meglio supergruppo; aggiungi il bot come **amministratore** e togli tutte le spunte disponibili (basta lo stato admin per ricevere messaggi e reaction; nessuna gestione membri/cancellazione).
 3. **Canale privato**: aggiungi il bot come admin con il solo permesso **Pubblica messaggi**; accesso limitato alle persone autorizzate.
 4. **Menu comandi**: il bot lo configura all'avvio via Bot API. Pubblici (in inglese): `nomina`, `help`. Agli admin compaiono anche `stato`, `votazioni`, `risolvi`, `sondaggio` in privato e nel gruppo.
 5. **Aggiornamenti**: il codice richiede già `message`, `message_reaction`, `message_reaction_count`, `poll`.
@@ -99,7 +99,7 @@ Avviso da pubblicare nel gruppo:
 - **Non salvati**: testo, caption, media, nomi, username, payload Telegram, ID autore reaction, ID votanti.
 - **Salvati in SQLite**: chat/message ID, date, topic, reply, conteggi reaction/risposte, stato archivio e link ai post, candidati/risultati dei sondaggi, stato tornei.
 - **Retention**: metadati eliminati dopo `METADATA_RETENTION_MONTHS` (default 13), preservando candidati di votazioni, tornei e sondaggi aperti; `update_id` processati per 7 giorni.
-- **Log**: solo codici sintetici; nessun contenuto o segreto. I logger di `python-telegram-bot`/`httpx` sono disattivati.
+- **Log**: solo codici sintetici, conteggi e nomi di classe; nessun ID, contenuto o segreto. I logger di `python-telegram-bot`/`httpx` sono disattivati.
 - Checklist pre-pubblicazione: [`docs/SECURITY_CHECKLIST.md`](docs/SECURITY_CHECKLIST.md).
 
 ## Test
@@ -108,7 +108,7 @@ Avviso da pubblicare nel gruppo:
 pytest -q
 ```
 
-I test usano dati sintetici e un gateway finto, senza rete, e coprono reaction, contesto, archivio, classifica, sondaggi manuali/mensili, torneo, retention, privacy, configurazione, errori Telegram e menu comandi.
+I test usano dati sintetici e un gateway finto, senza rete, e coprono reaction, contesto, archivio, classifica, sondaggi manuali/mensili, torneo, retention, privacy, configurazione, errori Telegram e menu comandi (119 test).
 
 ## Limiti principali
 

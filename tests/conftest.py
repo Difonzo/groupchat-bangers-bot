@@ -246,11 +246,11 @@ def runtime(settings, db, gateway, clock) -> BotRuntime:
     return BotRuntime(settings, db, gateway, clock)
 
 
-DASH_LINE = "-" * 32
+DASH_FRAGMENT = "-" * 16
 
 
 def dash_lines(texts):
-    return [t for t in texts if DASH_LINE in t]
+    return [t for t in texts if DASH_FRAGMENT in t]
 
 
 def make_event(

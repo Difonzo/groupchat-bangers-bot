@@ -340,7 +340,7 @@ class ManualPollService:
                 """,
                 (sent.poll_id, sent.message_id, to_iso(now), manual_id),
             )
-        logger.info("Sondaggio manuale creato: id=%s", manual_id)
+        logger.info("Sondaggio manuale creato")
         return "poll_open"
 
     # ------------------------------------------------------------------ tick

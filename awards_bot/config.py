@@ -83,7 +83,9 @@ def _parse_int(env: Mapping[str, str], name: str, default: int | None = None) ->
         raise ConfigError(f"{name} deve essere un numero intero") from exc
 
 
-def _parse_int_list(env: Mapping[str, str], name: str) -> tuple[int, ...]:
+def _parse_int_list(
+    env: Mapping[str, str], name: str, *, positive: bool = False
+) -> tuple[int, ...]:
     raw = _get(env, name)
     if raw is None:
         return ()
@@ -93,11 +95,14 @@ def _parse_int_list(env: Mapping[str, str], name: str) -> tuple[int, ...]:
         if not part:
             continue
         try:
-            result.append(int(part, 10))
+            value = int(part, 10)
         except ValueError as exc:
             raise ConfigError(
                 f"{name} deve contenere ID numerici separati da virgola"
             ) from exc
+        if positive and value <= 0:
+            raise ConfigError(f"{name} deve contenere solo ID utente positivi")
+        result.append(value)
     return tuple(dict.fromkeys(result))
 
 
@@ -186,7 +191,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         "METADATA_RETENTION_MONTHS", _parse_int(env, "METADATA_RETENTION_MONTHS", 13), 1, 1200
     )
 
-    admin_ids = _parse_int_list(env, "ADMIN_USER_IDS")
+    admin_ids = _parse_int_list(env, "ADMIN_USER_IDS", positive=True)
     extra_finalists = _parse_choice(
         env, "TOURNAMENT_EXTRA_FINALISTS", "runner_up", EXTRA_FINALISTS_CHOICES
     )

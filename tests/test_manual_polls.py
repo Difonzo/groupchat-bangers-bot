@@ -278,6 +278,30 @@ async def test_sondaggio_persistent_tie_resolved_by_admin(runtime, gateway, cloc
         assert conn.execute("SELECT winner_message_id FROM manual_polls WHERE id = 1").fetchone()["winner_message_id"] == 601
 
 
+async def test_sondaggio_stuck_creation_goes_to_awaiting_admin(
+    runtime, gateway, clock
+):
+    seed_archived(runtime.db, 801, "2026-11-10T12:00:00+00:00")
+    seed_archived(runtime.db, 802, "2026-11-11T12:00:00+00:00")
+    await admin_command(runtime, gateway, clock, 1, "/sondaggio")
+    with runtime.db.transaction() as conn:
+        conn.execute(
+            """
+            UPDATE manual_polls
+            SET status = 'creating_poll', poll_id = NULL, poll_message_id = NULL
+            WHERE id = 1
+            """
+        )
+    await runtime.manual_polls.tick(clock.now + timedelta(seconds=5))
+    with runtime.db.read() as conn:
+        row = conn.execute("SELECT * FROM manual_polls WHERE id = 1").fetchone()
+        assert row["status"] == "awaiting_admin"
+        assert row["error_code"] == "poll_creation_interrupted"
+    admin_msgs = gateway.sent_to(9001) + gateway.sent_to(9002)
+    assert any("creazione interrotta" in m.text.lower() for m in admin_msgs)
+    assert len(gateway.poll_posts) == 1  # nessun nuovo sondaggio
+
+
 async def test_sondaggio_retryable_poll_failure_retries_without_duplicate_listing(
     runtime, gateway, clock
 ):

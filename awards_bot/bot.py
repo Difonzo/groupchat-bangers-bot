@@ -195,6 +195,15 @@ def create_application(settings: Settings):
 
     async def post_init(application: Any) -> None:
         runtime: BotRuntime = box["runtime"]
+        username = getattr(application.bot, "username", None)
+        if not username:
+            try:
+                username = (await application.bot.get_me()).username
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Username del bot non disponibile: %s", type(exc).__name__
+                )
+        runtime.processor.set_bot_username(username)
         await configure_bot_commands(application.bot, settings)
         await runtime.recover_startup()
         runtime.start_background()
