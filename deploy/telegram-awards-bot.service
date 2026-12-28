@@ -1,0 +1,36 @@
+[Unit]
+Description=Telegram Awards Bot (long polling)
+Documentation=file:/opt/telegram-awards-bot/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=telegram-awards-bot
+Group=telegram-awards-bot
+WorkingDirectory=/opt/telegram-awards-bot
+# File con permessi 600 root:root; systemd lo legge prima di passare all'utente non-root.
+EnvironmentFile=/etc/telegram-awards-bot.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/telegram-awards-bot/.venv/bin/python -m awards_bot
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Irrobustimento (il DB è l'unica directory scrivibile)
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/telegram-awards-bot
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
