@@ -20,6 +20,7 @@ def test_valid_configuration_with_defaults(base_env):
     assert settings.tournament_seeding == "standard"
     assert settings.manual_poll_min_minutes == 1
     assert settings.manual_poll_max_days == 365
+    assert settings.monthly_nomination_limit == 5
 
 
 def test_missing_required_variable_mentions_name_not_secrets(base_env):
@@ -70,6 +71,7 @@ def test_removed_reminder_variables_are_not_required(base_env):
         ("AUTO_FORWARD_REACTIONS", "0"),
         ("MONTHLY_SHORTLIST_SIZE", "11"),
         ("MONTHLY_SHORTLIST_SIZE", "1"),
+        ("MONTHLY_NOMINATION_LIMIT", "-1"),
         ("CONTEXT_WINDOW_MINUTES", "-1"),
         ("MONTHLY_VOTE_DURATION_HOURS", "0"),
         ("MANUAL_POLL_MIN_MINUTES", "0"),

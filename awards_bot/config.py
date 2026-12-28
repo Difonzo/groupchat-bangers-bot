@@ -37,6 +37,7 @@ class Settings:
     context_window_minutes: int = 5
     max_reply_chain_depth: int = 10
     monthly_vote_duration_hours: int = 24
+    monthly_nomination_limit: int = 5
     tournament_round_hours: int = 24
     tiebreak_vote_hours: int = 12
     manual_poll_min_minutes: int = 1
@@ -169,6 +170,12 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         1,
         24 * 60,
     )
+    nomination_limit = _check_range(
+        "MONTHLY_NOMINATION_LIMIT",
+        _parse_int(env, "MONTHLY_NOMINATION_LIMIT", 5),
+        0,
+        1000,
+    )
     round_hours = _check_range(
         "TOURNAMENT_ROUND_HOURS", _parse_int(env, "TOURNAMENT_ROUND_HOURS", 24), 1, 24 * 60
     )
@@ -223,6 +230,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         context_window_minutes=context_window,
         max_reply_chain_depth=chain_depth,
         monthly_vote_duration_hours=monthly_hours,
+        monthly_nomination_limit=nomination_limit,
         tournament_round_hours=round_hours,
         tiebreak_vote_hours=tiebreak_hours,
         manual_poll_min_minutes=manual_poll_min,

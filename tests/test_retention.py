@@ -31,6 +31,22 @@ def insert_message(db, message_id, date_iso, *, archived=False, archive_reason=N
         )
 
 
+def test_retention_cleans_old_nomination_quota(runtime):
+    now = datetime(2027, 12, 15, 12, 0, tzinfo=UTC)
+    with runtime.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO nomination_usage (month_key, user_hash, used, updated_at_utc) VALUES ('2026-10', 'h1', 5, '2026-10-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO nomination_usage (month_key, user_hash, used, updated_at_utc) VALUES ('2027-11', 'h2', 2, '2027-11-01T00:00:00+00:00')"
+        )
+    report = runtime.retention.cleanup(now)
+    assert report.nomination_usage_deleted == 1
+    with runtime.db.read() as conn:
+        keys = [r["month_key"] for r in conn.execute("SELECT month_key FROM nomination_usage")]
+    assert keys == ["2027-11"]
+
+
 def test_retention_manual_polls_and_protected_polls(runtime):
     now = datetime(2027, 12, 15, 12, 0, tzinfo=UTC)
     old_iso = "2026-10-01T12:00:00+00:00"

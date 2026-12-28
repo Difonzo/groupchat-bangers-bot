@@ -27,6 +27,7 @@ from .manual_polls import (
     ManualPollService,
 )
 from .monthly import MonthlyService
+from .nomination_quota import consume_nomination_quota
 from .models import (
     GatewayError,
     MessageEvent,
@@ -195,15 +196,35 @@ class UpdateProcessor:
                                 # solo con un esito definitivo.
                                 nominate = (target_id, "existing")
                             else:
-                                request_archive(
+                                allowed, _used = consume_nomination_quota(
                                     conn,
-                                    event.chat_id,
-                                    target_id,
-                                    "manual",
-                                    now_iso,
-                                    allow_failed=True,
+                                    secret=self.settings.telegram_bot_token,
+                                    tz=self.tz,
+                                    chat_id=event.chat_id,
+                                    user_id=event.user_id,
+                                    now=now,
+                                    limit=self.settings.monthly_nomination_limit,
                                 )
-                                nominate = (target_id, "new")
+                                if not allowed:
+                                    replies.append(
+                                        _Reply(
+                                            event.chat_id,
+                                            "❌ Limite raggiunto: puoi usare /nomina al massimo "
+                                            f"{self.settings.monthly_nomination_limit} volte al mese. "
+                                            "Riprova il mese prossimo.",
+                                            event.topic_id,
+                                        )
+                                    )
+                                else:
+                                    request_archive(
+                                        conn,
+                                        event.chat_id,
+                                        target_id,
+                                        "manual",
+                                        now_iso,
+                                        allow_failed=True,
+                                    )
+                                    nominate = (target_id, "new")
                     elif cmd in (
                         "stato",
                         "votazioni",

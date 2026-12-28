@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class CleanupReport:
+    nomination_usage_deleted: int = 0
     messages_deleted: int = 0
     processed_updates_deleted: int = 0
     polls_deleted: int = 0
@@ -210,14 +211,27 @@ class RetentionService:
             )
             manual_polls_deleted = cur.rowcount
 
+            from zoneinfo import ZoneInfo
+
+            cutoff_local = add_months(now, -self.settings.metadata_retention_months).astimezone(
+                ZoneInfo(self.settings.timezone)
+            )
+            cutoff_month_key = f"{cutoff_local.year:04d}-{cutoff_local.month:02d}"
+            cur = conn.execute(
+                "DELETE FROM nomination_usage WHERE month_key < ?",
+                (cutoff_month_key,),
+            )
+            nomination_usage_deleted = cur.rowcount
+
         logger.info(
-            "Pulizia retention completata: messaggi=%s update=%s sondaggi=%s run=%s tornei=%s manuali=%s",
+            "Pulizia retention completata: messaggi=%s update=%s sondaggi=%s run=%s tornei=%s manuali=%s quote=%s",
             messages_deleted,
             processed_deleted,
             polls_deleted,
             runs_deleted,
             tournaments_deleted,
             manual_polls_deleted,
+            nomination_usage_deleted,
         )
         return CleanupReport(
             messages_deleted=messages_deleted,
@@ -226,4 +240,5 @@ class RetentionService:
             monthly_runs_deleted=runs_deleted,
             tournaments_deleted=tournaments_deleted,
             manual_polls_deleted=manual_polls_deleted,
+            nomination_usage_deleted=nomination_usage_deleted,
         )

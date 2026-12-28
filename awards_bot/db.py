@@ -54,6 +54,14 @@ CREATE TABLE IF NOT EXISTS reaction_counts (
         ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS nomination_usage (
+    month_key TEXT NOT NULL,
+    user_hash TEXT NOT NULL,
+    used INTEGER NOT NULL CHECK (used >= 0),
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (month_key, user_hash)
+);
+
 CREATE TABLE IF NOT EXISTS monthly_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     year INTEGER NOT NULL,
