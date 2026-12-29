@@ -314,7 +314,9 @@ class BangerVoteService:
                 if refreshed is not None:
                     await self._decide(refreshed, now)
                 return
-            await self._fail_vote(int(poll_row["ref_id"]), exc.code, now)
+            await self._fail_vote(
+                int(poll_row["id"]), int(poll_row["ref_id"]), exc.code, now
+            )
             return
 
         with self.db.transaction() as conn:
@@ -332,16 +334,37 @@ class BangerVoteService:
         if refreshed is not None:
             await self._decide(refreshed, now)
 
-    async def _fail_vote(self, vote_id: int, code: str, now: datetime) -> None:
-        self._update(
-            vote_id,
-            status="failed",
-            error_code=code,
-            updated_at_utc=to_iso(now),
-        )
-        await self.notify_admins(
-            f"Voto banger #{vote_id}: chiusura non riuscita (codice {code}): serve un admin"
-        )
+    async def _fail_vote(
+        self, poll_row_id: int, vote_id: int, code: str, now: datetime
+    ) -> None:
+        now_iso = to_iso(now)
+        with self.db.transaction() as conn:
+            vote = conn.execute(
+                "SELECT status, error_code FROM banger_votes WHERE id = ?",
+                (vote_id,),
+            ).fetchone()
+            already_failed = (
+                vote is not None
+                and vote["status"] == "failed"
+                and vote["error_code"] == code
+            )
+            conn.execute(
+                "UPDATE polls SET status = 'error' WHERE id = ?",
+                (poll_row_id,),
+            )
+            if not already_failed:
+                conn.execute(
+                    """
+                    UPDATE banger_votes
+                    SET status = 'failed', error_code = ?, updated_at_utc = ?
+                    WHERE id = ?
+                    """,
+                    (code, now_iso, vote_id),
+                )
+        if not already_failed:
+            await self.notify_admins(
+                f"Voto banger #{vote_id}: chiusura non riuscita (codice {code}): serve un admin"
+            )
 
     async def _decide(self, poll_row: sqlite3.Row, now: datetime) -> None:
         vote_id = int(poll_row["ref_id"])

@@ -175,6 +175,36 @@ async def test_banger_rejected_early_at_five_no_and_block_deleted(
     assert gateway.channel_texts() == []
 
 
+async def test_banger_deleted_poll_fails_once_without_loop(runtime, gateway, clock):
+    await trigger_auto_candidate(runtime, gateway)
+    await runtime.banger_votes.tick(clock.now)
+    poll_id = gateway.poll_posts[0][2]
+    # Simula un sondaggio eliminato a mano: stop_poll risponde bad_request.
+    gateway.fail_next(
+        "stop_poll", poll_id, GatewayError("bad_request", retryable=False)
+    )
+    later = clock.now + timedelta(hours=25)
+    clock.now = later
+    await runtime.banger_votes.tick(later)
+    with runtime.db.read() as conn:
+        vote = conn.execute("SELECT * FROM banger_votes").fetchone()
+        assert vote["status"] == "failed"
+        assert vote["error_code"] == "bad_request"
+        poll_row = get_poll_by_poll_id(conn, poll_id)
+        assert poll_row["status"] == "error"
+    notices = [
+        m.text for m in gateway.sent_to(9001) if "chiusura non riuscita" in m.text
+    ]
+    assert len(notices) == 1
+
+    await runtime.banger_votes.tick(later + timedelta(minutes=5))
+    await runtime.banger_votes.tick(later + timedelta(minutes=10))
+    notices_after = [
+        m.text for m in gateway.sent_to(9001) if "chiusura non riuscita" in m.text
+    ]
+    assert len(notices_after) == 1
+
+
 async def test_banger_vote_rejected_deletes_whole_block_and_note(runtime, gateway, clock):
     base = clock.now
     await observe(runtime, 1, 9, date=base - timedelta(minutes=1))

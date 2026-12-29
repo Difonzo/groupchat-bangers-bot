@@ -113,7 +113,7 @@ Avviso da pubblicare nel gruppo:
 pytest -q
 ```
 
-I test usano dati sintetici e un gateway finto, senza rete, e coprono reaction, voto banger (automatico e `/nomina`, approvazione anticipata a 5 `Sì`, bocciatura anticipata a 5 `No`, eliminazione del poll confermato, bocciatura con eliminazione del blocco, parità, retry), contesto, archivio, classifica, sondaggi manuali/mensili (incluse anteprime solo in RAM e link sotto il poll), torneo, retention, privacy, configurazione, errori Telegram, menu comandi e quota mensile `/nomina` (140 test).
+I test usano dati sintetici e un gateway finto, senza rete, e coprono reaction, voto banger (automatico e `/nomina`, approvazione anticipata a 5 `Sì`, bocciatura anticipata a 5 `No`, eliminazione del poll confermato, bocciatura con eliminazione del blocco, parità, retry), contesto, archivio, classifica, sondaggi manuali/mensili (incluse anteprime solo in RAM e link sotto il poll), torneo, retention, privacy, configurazione, errori Telegram, menu comandi e quota mensile `/nomina` (141 test).
 
 ## Limiti principali
 
