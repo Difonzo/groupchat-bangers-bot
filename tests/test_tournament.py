@@ -236,7 +236,9 @@ async def test_tournament_with_fewer_than_two_candidates_not_held(db, gateway, c
         assert t["status"] == "not_held"
         assert t["participant_count"] == 1
     assert gateway.poll_posts == []
-    assert any("non viene organizzato" in t for t in gateway.channel_texts())
+    assert gateway.channel_texts() == [
+        "Torneo 2026 non organizzato: candidati insufficienti (1)"
+    ]
 
 
 async def test_tournament_duplicate_candidates_are_not_repeated(db, gateway, clock):
@@ -299,7 +301,7 @@ async def test_tournament_tie_tiebreak_and_persistent_tie_awaits_admin(
         assert match["error_code"] == "tiebreak_tie"
         assert match["winner_seed"] is None
     admin_msgs = gateway.sent_to(9001) + gateway.sent_to(9002)
-    assert any("parità persistente" in m.text.lower() for m in admin_msgs)
+    assert any("Parità torneo 2026" in m.text for m in admin_msgs)
     assert len(gateway.poll_posts) == 2
     await runtime.tournament.tick(now3 + timedelta(hours=1))
     assert len(gateway.poll_posts) == 2
@@ -407,28 +409,26 @@ async def test_risolvi_tournament_tie_restarts_and_crowns(runtime, gateway, cloc
     await runtime.processor.handle_message(
         make_event(update_id=601, chat_id=group, message_id=900, date=clock.now, user_id=501, command_text="/risolvi torneo 2026 1 1 B")
     )
-    assert "riservato" in gateway.sent_to(group)[-1].text
+    assert gateway.sent_to(group)[-1].text == "Solo admin"
 
     await runtime.processor.handle_message(
         make_event(update_id=602, chat_id=group, message_id=901, date=clock.now, user_id=9001, command_text="/risolvi")
     )
     list_text = gateway.sent_to(group)[-1].text
-    assert "Torneo 2026, turno 1 (Finale), sfida 1" in list_text
-    assert "/risolvi torneo 2026 1 1" in list_text
+    assert "Torneo 2026 · Finale · Sfida 1: A, B" in list_text
+    assert "/risolvi torneo 2026 1 1 A" in list_text
 
     await runtime.processor.handle_message(
         make_event(update_id=603, chat_id=group, message_id=902, date=clock.now, user_id=9001, command_text="/risolvi torneo 2026 1 1 Z")
     )
     invalid_text = gateway.sent_to(group)[-1].text
-    assert "Etichetta non valida" in invalid_text
-    assert "A, B" in invalid_text
+    assert invalid_text == "Etichetta non valida: A o B"
 
     await runtime.processor.handle_message(
         make_event(update_id=604, chat_id=group, message_id=903, date=clock.now, user_id=9001, command_text="/risolvi torneo 2026 1 1 b")
     )
     reply = gateway.sent_to(group)[-1].text
-    assert "Parità risolta" in reply
-    assert "Torneo concluso" in reply
+    assert reply == "Fatto: vince B · torneo concluso"
     with runtime.db.read() as conn:
         t = conn.execute("SELECT * FROM tournaments WHERE year = 2026").fetchone()
         assert t["status"] == "completed"
@@ -443,7 +443,7 @@ async def test_risolvi_tournament_tie_restarts_and_crowns(runtime, gateway, cloc
     await runtime.processor.handle_message(
         make_event(update_id=605, chat_id=group, message_id=904, date=clock.now, user_id=9001, command_text="/risolvi torneo 2026 1 1 A")
     )
-    assert "non è in attesa" in gateway.sent_to(group)[-1].text
+    assert gateway.sent_to(group)[-1].text == "Già risolta"
     with runtime.db.read() as conn:
         assert conn.execute("SELECT champion_message_id FROM tournaments WHERE year = 2026").fetchone()["champion_message_id"] == 302
 
@@ -483,8 +483,7 @@ async def test_risolvi_tournament_multiple_ties_resumes_only_when_all_resolved(
         make_event(update_id=701, chat_id=group, message_id=900, date=clock.now, user_id=9001, command_text="/risolvi torneo 2026 1 1 A")
     )
     reply1 = gateway.sent_to(group)[-1].text
-    assert "Parità risolta" in reply1
-    assert "Sfide ancora in attesa di amministratore: 1" in reply1
+    assert reply1 == "Fatto: vince A · resta 1 sfida in attesa"
     assert len(gateway.poll_posts) == 4  # il torneo non è ancora ripartito
     with runtime.db.read() as conn:
         t = conn.execute("SELECT status FROM tournaments WHERE year = 2026").fetchone()
@@ -494,8 +493,7 @@ async def test_risolvi_tournament_multiple_ties_resumes_only_when_all_resolved(
         make_event(update_id=702, chat_id=group, message_id=901, date=clock.now, user_id=9001, command_text="/risolvi torneo 2026 1 2 B")
     )
     reply2 = gateway.sent_to(group)[-1].text
-    assert "Parità risolta" in reply2
-    assert "Torneo fatto ripartire" in reply2
+    assert reply2 == "Fatto: vince B · torneo ripartito"
     assert len(gateway.poll_posts) == 5  # creata la finale
     with runtime.db.read() as conn:
         t = conn.execute("SELECT status FROM tournaments WHERE year = 2026").fetchone()

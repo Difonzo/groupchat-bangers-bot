@@ -75,45 +75,74 @@ async def test_sondaggio_default_takes_latest_archived_and_creates_poll(
             replies=idx,
         )
     now = clock.now  # 2026-11-15 12:00 UTC = 13:00 Europe/Rome
+    # Anteprime solo in memoria (come se fossero state inoltrate dal bot).
+    previews = {
+        105: "ultimo messaggio",
+        104: "secondo messaggio",
+        103: "terzo messaggio",
+        102: "quarto messaggio",
+        101: "quinto messaggio",
+    }
+    for mid, preview in previews.items():
+        runtime.preview_cache.put(GROUP, mid, preview)
     # Non amministratore: rifiutato, nessun sondaggio.
     text = await admin_command(runtime, gateway, clock, 1, "/sondaggio", user_id=501)
-    assert "riservato" in text
+    assert "Solo admin" in text
     assert gateway.poll_posts == []
 
     text = await admin_command(runtime, gateway, clock, 2, "/sondaggio")
-    assert "Sondaggio manuale #1 avviato" in text
-    assert "5 candidati" in text
-    assert "16/11/2026 13:00" in text
+    assert "Sondaggio #1 online: 5 opzioni" in text
+    assert "chiude il 16/11 13:00" in text
     assert len(gateway.poll_posts) == 1
     poll_payload = gateway.poll_posts[0]
     assert poll_payload[0] == CHANNEL
     poll = gateway.polls[poll_payload[2]]
     assert poll.question.startswith("Sondaggio manuale — 15/11/2026 13:00")
-    # Ultimi archiviati: 105 (14/11), 104, 103, 102, 101.
-    assert poll.options == [
-        "A · 14/11",
-        "B · 13/11",
-        "C · 12/11",
-        "D · 11/11",
-        "E · 10/11",
+    # Ultimi archiviati: 105 (14/11), 104, 103, 102, 101 con anteprima testuale.
+    expected_options = [
+        "A · 14/11 · ultimo messaggio",
+        "B · 13/11 · secondo messaggio",
+        "C · 12/11 · terzo messaggio",
+        "D · 11/11 · quarto messaggio",
+        "E · 10/11 · quinto messaggio",
     ]
+    assert poll.options == expected_options
+    assert all(len(opt) <= 100 for opt in poll.options)
+    # Un solo post: sotto il sondaggio ci sono i pulsanti link al gruppo.
+    assert poll.buttons == [
+        [
+            ("🔗 A · 14/11", "https://t.me/c/1111111111/105"),
+            ("🔗 B · 13/11", "https://t.me/c/1111111111/104"),
+        ],
+        [
+            ("🔗 C · 12/11", "https://t.me/c/1111111111/103"),
+            ("🔗 D · 11/11", "https://t.me/c/1111111111/102"),
+        ],
+        [("🔗 E · 10/11", "https://t.me/c/1111111111/101")],
+    ]
+    assert gateway.channel_texts() == []  # nessun post elenco separato
     with runtime.db.read() as conn:
         manual = conn.execute("SELECT * FROM manual_polls WHERE id = 1").fetchone()
         assert manual["status"] == "poll_open"
         assert manual["error_code"] is None
+        assert "ultimo messaggio" not in manual["options_json"]
+        assert "secondo messaggio" not in manual["options_json"]
         options = json.loads(manual["options_json"])
         assert [o["message_id"] for o in options] == [105, 104, 103, 102, 101]
         assert options[0]["label"] == "A" and options[0]["reaction_total"] == 7
+        assert "text" not in options[0]  # l'anteprima non viene persistita in chiaro nei metadati
         poll_row = get_poll_by_poll_id(conn, manual["poll_id"])
         assert poll_row["kind"] == "manual"
         assert poll_row["ref_id"] == 1
+        assert "ultimo messaggio" not in poll_row["options_json"]
         assert from_iso(poll_row["close_at_utc"]) == now + timedelta(hours=24)
-    listing = [t for t in gateway.channel_texts() if "Sondaggio manuale" in t]
-    assert len(listing) == 1
-    assert "Sondaggio manuale — 15/11/2026 13:00" in listing[0]
-    assert "https://t.me/c/2222222222/5105" in listing[0]
-    assert "Candidati: 5" in listing[0]
-    assert "durata 24h" in listing[0]
+        # Nessuna tabella/colonna di anteprime persistite nel DB.
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='message_previews'"
+        ).fetchone()[0] == 0
+    # La cache è solo in RAM: al riavvio (nuovo runtime) le anteprime spariscono.
+    restarted = BotRuntime(runtime.settings, runtime.db, gateway, clock)
+    assert restarted.preview_cache.get(GROUP, 105) is None
 
     # Tick successivo: non duplica.
     await runtime.manual_polls.tick(now + timedelta(minutes=1))
@@ -125,14 +154,25 @@ async def test_sondaggio_default_takes_latest_archived_and_creates_poll(
     assert "A=0" in vot_text
 
 
+async def test_sondaggio_option_preview_truncated_to_100_chars(runtime, gateway, clock):
+    seed_archived(runtime.db, 111, "2026-11-10T12:00:00+00:00")
+    seed_archived(runtime.db, 112, "2026-11-11T12:00:00+00:00")
+    runtime.preview_cache.put(GROUP, 112, "parola " * 40)
+    runtime.preview_cache.put(GROUP, 111, "breve")
+    await admin_command(runtime, gateway, clock, 1, "/sondaggio 2")
+    poll = gateway.polls[gateway.poll_posts[0][2]]
+    assert all(len(opt) <= 100 for opt in poll.options)
+    assert poll.options[0].endswith("…")
+    assert poll.options[1] == "B · 10/11 · breve"
+
+
 async def test_sondaggio_count_and_custom_duration(runtime, gateway, clock):
     seed_archived(runtime.db, 201, "2026-11-10T12:00:00+00:00")
     seed_archived(runtime.db, 202, "2026-11-11T12:00:00+00:00")
     seed_archived(runtime.db, 203, "2026-11-12T12:00:00+00:00")
     now = clock.now
     text = await admin_command(runtime, gateway, clock, 1, "/sondaggio 2 2h30m")
-    assert "Sondaggio manuale #1 avviato" in text
-    assert "2 candidati" in text
+    assert "Sondaggio #1 online: 2 opzioni" in text
     assert len(gateway.poll_posts) == 1
     poll = gateway.polls[gateway.poll_posts[0][2]]
     assert poll.options == ["A · 12/11", "B · 11/11"]
@@ -154,7 +194,11 @@ async def test_sondaggio_validation_and_insufficient_archived(runtime, gateway, 
         start=2,
     ):
         text = await admin_command(runtime, gateway, clock, 10 + idx, bad)
-        assert "Uso:" in text or "non valido" in text or "Durata" in text
+        assert (
+            "Uso:" in text
+            or "Candidati:" in text
+            or "Durata" in text
+        )
     assert gateway.poll_posts == []
 
 
@@ -187,7 +231,7 @@ async def test_sondaggio_close_saves_result_and_announces_winner_after_restart(
         assert poll_row["total_voters"] == 7
     announcements = [t for t in gateway.channel_texts() if "Vince" in t]
     assert len(announcements) == 1
-    assert "Sondaggio manuale" in announcements[0]
+    assert announcements[0].startswith("Vince ")
     assert "4 voti" in announcements[0]
     assert "https://t.me/c/2222222222/5402" in announcements[0]
 
@@ -213,7 +257,7 @@ async def test_sondaggio_tiebreak_then_unique_winner(runtime, gateway, clock):
         tb = get_poll_by_poll_id(conn, tiebreak_id)
         assert tb["kind"] == "manual_tiebreak"
         assert from_iso(tb["close_at_utc"]) == t1 + timedelta(hours=12)
-        assert tb["question"].startswith("Spareggio — Sondaggio manuale")
+        assert tb["question"].startswith("Spareggio · Sondaggio manuale 15/11")
     gateway.set_poll_counts(tiebreak_id, [4, 1])
     t2 = t1 + timedelta(hours=13)
     clock.now = t2
@@ -252,17 +296,17 @@ async def test_sondaggio_persistent_tie_resolved_by_admin(runtime, gateway, cloc
     assert any("/risolvi sondaggio 1" in m.text for m in admin_msgs)
 
     list_text = await admin_command(runtime, gateway, clock, 2, "/risolvi")
-    assert "Sondaggio manuale #1" in list_text
-    assert "/risolvi sondaggio 1" in list_text
+    assert "Sondaggio #1" in list_text
+    assert "/risolvi sondaggio 1 A" in list_text
     invalid = await admin_command(runtime, gateway, clock, 3, "/risolvi sondaggio 1 Z")
-    assert "Etichetta non valida" in invalid and "A, B" in invalid
+    assert "Etichetta non valida: A o B" in invalid
     non_admin = await admin_command(
         runtime, gateway, clock, 4, "/risolvi sondaggio 1 B", user_id=501
     )
-    assert "riservato" in non_admin
+    assert "Solo admin" in non_admin
 
     reply = await admin_command(runtime, gateway, clock, 5, "/risolvi sondaggio 1 b")
-    assert "Parità del sondaggio manuale #1 risolta: vince B" in reply
+    assert reply == "Fatto: vince B"
     with runtime.db.read() as conn:
         manual = conn.execute("SELECT * FROM manual_polls WHERE id = 1").fetchone()
         assert manual["status"] == "resolved"
@@ -273,7 +317,7 @@ async def test_sondaggio_persistent_tie_resolved_by_admin(runtime, gateway, cloc
     assert len(gateway.poll_posts) == 2
     assert len([t for t in gateway.channel_texts() if "Vince" in t]) == 1
     again = await admin_command(runtime, gateway, clock, 6, "/risolvi sondaggio 1 A")
-    assert "non è in attesa" in again
+    assert again == "Già risolto"
     with runtime.db.read() as conn:
         assert conn.execute("SELECT winner_message_id FROM manual_polls WHERE id = 1").fetchone()["winner_message_id"] == 601
 
@@ -302,25 +346,23 @@ async def test_sondaggio_stuck_creation_goes_to_awaiting_admin(
     assert len(gateway.poll_posts) == 1  # nessun nuovo sondaggio
 
 
-async def test_sondaggio_retryable_poll_failure_retries_without_duplicate_listing(
+async def test_sondaggio_retryable_poll_failure_retries_without_duplicates(
     runtime, gateway, clock
 ):
     seed_archived(runtime.db, 701, "2026-11-10T12:00:00+00:00")
     seed_archived(runtime.db, 702, "2026-11-11T12:00:00+00:00")
     gateway.fail_next("send_poll", CHANNEL, GatewayError("network", retryable=True))
     text = await admin_command(runtime, gateway, clock, 1, "/sondaggio")
-    assert "in preparazione" in text
+    assert "in coda" in text
     with runtime.db.read() as conn:
         manual = conn.execute("SELECT * FROM manual_polls WHERE id = 1").fetchone()
         assert manual["status"] == "publishing"
-        assert manual["listing_channel_message_id"] is not None
         assert manual["poll_id"] is None
-    listing_count = len([t for t in gateway.channel_texts() if "Sondaggio manuale" in t])
-    assert listing_count == 1
+    assert gateway.channel_texts() == []
     await runtime.manual_polls.tick(clock.now + timedelta(seconds=5))
     with runtime.db.read() as conn:
         manual = conn.execute("SELECT * FROM manual_polls WHERE id = 1").fetchone()
         assert manual["status"] == "poll_open"
         assert manual["poll_id"] is not None
     assert len(gateway.poll_posts) == 1
-    assert len([t for t in gateway.channel_texts() if "Sondaggio manuale" in t]) == 1
+    assert gateway.channel_texts() == []  # un solo post: il sondaggio, nessun elenco

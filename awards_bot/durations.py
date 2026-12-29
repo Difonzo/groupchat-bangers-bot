@@ -19,20 +19,16 @@ def parse_duration_value(
 ) -> timedelta:
     tokens = text.strip().split()
     if not tokens or not all(_TOKEN_RE.fullmatch(token) for token in tokens):
-        raise DurationParseError(
-            "Durata non valida o ambigua. Usa per esempio 24h, 2h30m oppure 3g 4h."
-        )
+        raise DurationParseError("Durata non valida (es. 24h, 2h30m, 3g)")
     total_seconds = 0
     for token in tokens:
         for number, unit in _PART_RE.findall(token):
             total_seconds += int(number) * _UNIT_SECONDS[unit.lower()]
     if total_seconds <= 0:
-        raise DurationParseError("La durata deve essere maggiore di zero.")
+        raise DurationParseError("Durata non valida")
     duration = timedelta(seconds=total_seconds)
     if duration < timedelta(minutes=min_minutes):
-        raise DurationParseError(
-            f"Durata troppo breve: minimo {min_minutes} minuti."
-        )
+        raise DurationParseError(f"Durata troppo breve (min {min_minutes} minuti)")
     if duration > timedelta(days=max_days):
-        raise DurationParseError(f"Durata troppo lunga: massimo {max_days} giorni.")
+        raise DurationParseError(f"Durata troppo lunga (max {max_days} giorni)")
     return duration

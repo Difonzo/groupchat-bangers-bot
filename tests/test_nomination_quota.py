@@ -49,18 +49,21 @@ async def test_nomina_quota_five_per_user_per_month_and_reset(runtime, gateway, 
 
     with rt.db.read() as conn:
         for target, _ in threads[:5]:
-            assert get_message(conn, group, target).archive_state == "archived"
+            assert get_message(conn, group, target).archive_state == "voting"
         assert get_message(conn, group, 105).archive_state == "none"
         assert total_reactions(conn, group, 105) == 0
     replies = gateway.sent_to(group)
-    assert any("Limite raggiunto" in m.text and "5 volte al mese" in m.text for m in replies)
+    assert any(
+        "Nomine del mese finite (5/5). Si riparte il mese prossimo" in m.text
+        for m in replies
+    )
 
     # Un altro utente ha la sua quota.
     await _nominate(rt, clock, user_id=502, target_id=106, update_id=7)
     with rt.db.read() as conn:
-        assert get_message(conn, group, 106).archive_state == "archived"
+        assert get_message(conn, group, 106).archive_state == "voting"
 
-    # Un messaggio già archiviato non consuma quota e non dà "limite raggiunto".
+    # Un messaggio già candidato non consuma quota e non dà "limite raggiunto".
     await rt.processor.handle_message(
         make_event(
             update_id=999,
@@ -73,13 +76,13 @@ async def test_nomina_quota_five_per_user_per_month_and_reset(runtime, gateway, 
             reply_target_date=clock.now,
         )
     )
-    assert "già archiviato" in gateway.sent_to(group)[-1].text
+    assert gateway.sent_to(group)[-1].text == "Già archiviato"
 
     # Il mese successivo la quota riparte.
     clock.now = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
     await _nominate(rt, clock, user_id=501, target_id=107, update_id=8)
     with rt.db.read() as conn:
-        assert get_message(conn, group, 107).archive_state == "archived"
+        assert get_message(conn, group, 107).archive_state == "voting"
 
     # Privacy: solo HMAC, nessuna colonna con l'ID utente.
     with rt.db.read() as conn:
@@ -110,4 +113,7 @@ async def test_nomina_quota_zero_blocks_all(runtime, gateway, clock):
     await _nominate(rt, clock, user_id=501, target_id=300, update_id=1)
     with rt.db.read() as conn:
         assert get_message(conn, settings.source_group_id, 300).archive_state == "none"
-    assert "Limite raggiunto" in gateway.sent_to(settings.source_group_id)[-1].text
+    assert (
+        "Nomine del mese finite (0/0). Si riparte il mese prossimo"
+        in gateway.sent_to(settings.source_group_id)[-1].text
+    )

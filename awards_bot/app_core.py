@@ -8,12 +8,14 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from .archive import ArchiveService
+from .banger_votes import BangerVoteService
 from .config import Settings
 from .db import Database
 from .gateway import Gateway
 from .manual_polls import ManualPollService
 from .models import GatewayError
 from .monthly import MonthlyService
+from .preview_cache import PreviewCache
 from .processor import UpdateProcessor
 from .retention import RetentionService
 from .tournament import TournamentService
@@ -59,15 +61,21 @@ class BotRuntime:
         self.gateway = gateway
         self.clock = clock
         self.notify_admins = make_notify_admins(gateway, settings)
-        self.archive = ArchiveService(settings, db, gateway, clock)
+        self.preview_cache = PreviewCache()
+        self.archive = ArchiveService(
+            settings, db, gateway, clock, self.preview_cache
+        )
         self.monthly = MonthlyService(
-            settings, db, gateway, self.archive, clock, self.notify_admins
+            settings, db, gateway, clock, self.notify_admins
         )
         self.tournament = TournamentService(
             settings, db, gateway, self.archive, clock, self.notify_admins
         )
-        self.manual_polls = ManualPollService(
+        self.banger_votes = BangerVoteService(
             settings, db, gateway, clock, self.notify_admins
+        )
+        self.manual_polls = ManualPollService(
+            settings, db, gateway, clock, self.notify_admins, self.preview_cache
         )
         self.retention = RetentionService(settings, db)
         self.processor = UpdateProcessor(
@@ -79,6 +87,7 @@ class BotRuntime:
             monthly=self.monthly,
             tournament=self.tournament,
             manual_polls=self.manual_polls,
+            banger_votes=self.banger_votes,
         )
         self._tick_lock = asyncio.Lock()
         self._last_cleanup: datetime | None = None
@@ -89,6 +98,7 @@ class BotRuntime:
         async with self._tick_lock:
             steps = (
                 ("archivio", self.archive.archive_pending(20)),
+                ("voti_banger", self.banger_votes.tick(now)),
                 ("sondaggi_manuali", self.manual_polls.tick(now)),
                 ("mensile", self.monthly.tick(now)),
                 ("torneo", self.tournament.tick(now)),

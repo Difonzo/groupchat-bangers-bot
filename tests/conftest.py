@@ -63,6 +63,7 @@ class FakePoll:
     total_voters: int = 0
     is_closed: bool = False
     stop_calls: int = 0
+    buttons: object | None = None
 
 
 class FakeGateway:
@@ -78,8 +79,10 @@ class FakeGateway:
         self._poll_by_message: dict[tuple[int, int], FakePoll] = {}
         self._poll_counter = itertools.count(1)
         self.original_dates: dict[tuple[int, int], datetime] = {}
+        self.previews: dict[tuple[int, int], str] = {}
         self.failures: dict[tuple, deque[GatewayError]] = defaultdict(deque)
         self.calls: list[tuple] = []
+        self.deleted: list[tuple[int, int]] = []
 
     # ------------------------------------------------------------- test helpers
     def fail_next(self, op: str, key, error: GatewayError) -> None:
@@ -150,6 +153,7 @@ class FakeGateway:
         return ForwardResult(
             channel_message_id=channel_message_id,
             original_date_utc=original_date,
+            preview=self.previews.get((from_chat_id, message_id)),
         )
 
     async def send_poll(
@@ -159,6 +163,7 @@ class FakeGateway:
         options,
         *,
         message_thread_id: int | None = None,
+        buttons: object | None = None,
     ) -> SentPoll:
         self.calls.append(("send_poll", chat_id))
         self._maybe_fail("send_poll", chat_id)
@@ -172,6 +177,7 @@ class FakeGateway:
             question=question,
             options=list(options),
             counts=[0] * len(list(options)),
+            buttons=buttons,
         )
         self.polls[poll_id] = poll
         self._poll_by_message[(chat_id, message_id)] = poll
@@ -193,6 +199,21 @@ class FakeGateway:
             is_closed=True,
         )
 
+    async def delete_message(self, chat_id: int, message_id: int) -> None:
+        self.calls.append(("delete_message", chat_id, message_id))
+        self._maybe_fail("delete", message_id)
+        self.deleted.append((chat_id, message_id))
+        self.messages = [
+            m
+            for m in self.messages
+            if not (m.chat_id == chat_id and m.message_id == message_id)
+        ]
+        self.poll_posts = [
+            p
+            for p in self.poll_posts
+            if not (p[0] == chat_id and p[1] == message_id)
+        ]
+
 
 
 @pytest.fixture
@@ -204,6 +225,9 @@ def base_env(tmp_path):
         "TIMEZONE": "Europe/Rome",
         "DATABASE_PATH": str(tmp_path / "test.sqlite3"),
         "AUTO_FORWARD_REACTIONS": "5",
+        "BANGER_VOTE_HOURS": "24",
+        "BANGER_APPROVAL_VOTES": "5",
+        "BANGER_REJECTION_VOTES": "5",
         "MONTHLY_SHORTLIST_SIZE": "10",
         "CONTEXT_MESSAGES_BEFORE": "3",
         "CONTEXT_MESSAGES_AFTER": "3",

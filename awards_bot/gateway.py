@@ -39,9 +39,46 @@ class Gateway(Protocol):
         options: Sequence[str],
         *,
         message_thread_id: int | None = None,
+        buttons: Any | None = None,
     ) -> SentPoll: ...
 
     async def stop_poll(self, chat_id: int, message_id: int) -> PollSnapshot: ...
+
+    async def delete_message(self, chat_id: int, message_id: int) -> None: ...
+
+
+def _to_url_keyboard(buttons: Any) -> Any | None:
+    if not buttons:
+        return None
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    rows = [
+        [InlineKeyboardButton(text=text, url=url) for text, url in row]
+        for row in buttons
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+def _message_preview(message: Any) -> str | None:
+    text = getattr(message, "text", None) or getattr(message, "caption", None)
+    if isinstance(text, str) and text.strip():
+        return text
+    for attr, label in (
+        ("animation", "GIF"),
+        ("video", "Video"),
+        ("photo", "Foto"),
+        ("sticker", "Sticker"),
+        ("voice", "Vocale"),
+        ("audio", "Audio"),
+        ("document", "Documento"),
+        ("video_note", "Video nota"),
+        ("poll", "Sondaggio"),
+        ("location", "Posizione"),
+        ("contact", "Contatto"),
+    ):
+        if getattr(message, attr, None) is not None:
+            return f"[{label}]"
+    return None
 
 
 def _map_error(exc: Exception) -> GatewayError:
@@ -109,6 +146,7 @@ class TelegramBotGateway:
         return ForwardResult(
             channel_message_id=int(message.message_id),
             original_date_utc=original_date,
+            preview=_message_preview(message),
         )
 
     async def send_poll(
@@ -118,6 +156,7 @@ class TelegramBotGateway:
         options: Sequence[str],
         *,
         message_thread_id: int | None = None,
+        buttons: Any | None = None,
     ) -> SentPoll:
         kwargs: dict[str, Any] = {
             "chat_id": chat_id,
@@ -129,6 +168,9 @@ class TelegramBotGateway:
         }
         if message_thread_id is not None:
             kwargs["message_thread_id"] = message_thread_id
+        keyboard = _to_url_keyboard(buttons)
+        if keyboard is not None:
+            kwargs["reply_markup"] = keyboard
         try:
             message = await self._bot.send_poll(**kwargs)
         except Exception as exc:  # noqa: BLE001
@@ -149,3 +191,22 @@ class TelegramBotGateway:
             total_voters=int(poll.total_voter_count or 0),
             is_closed=bool(poll.is_closed),
         )
+
+    async def delete_message(self, chat_id: int, message_id: int) -> None:
+        from telegram.error import BadRequest
+
+        try:
+            await self._bot.delete_message(
+                chat_id=chat_id, message_id=message_id
+            )
+        except BadRequest as exc:
+            description = str(exc).lower()
+            if (
+                "message to delete not found" in description
+                or "message not found" in description
+                or "message_id_invalid" in description
+            ):
+                raise GatewayError("message_not_found", retryable=False) from None
+            raise _map_error(exc) from None
+        except Exception as exc:  # noqa: BLE001
+            raise _map_error(exc) from None

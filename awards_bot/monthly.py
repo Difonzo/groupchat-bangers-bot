@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
-from .archive import ArchiveService
 from .config import Settings
 from .db import Database
 from .gateway import Gateway
@@ -65,14 +64,12 @@ class MonthlyService:
         settings: Settings,
         db: Database,
         gateway: Gateway,
-        archive: ArchiveService,
         clock: Callable[[], datetime],
         notify_admins: NotifyAdmins,
     ) -> None:
         self.settings = settings
         self.db = db
         self.gateway = gateway
-        self.archive = archive
         self.clock = clock
         self.notify_admins = notify_admins
         self.tz = ZoneInfo(settings.timezone)
@@ -127,30 +124,41 @@ class MonthlyService:
             ).fetchone()
             if existing is not None:
                 return int(existing["id"])
-            archived, fallback = load_month_candidates(
+            candidates = load_month_candidates(
                 conn,
                 self.settings.source_group_id,
                 to_iso(start),
                 to_iso(end),
             )
             shortlist = select_shortlist(
-                archived, fallback, self.settings.monthly_shortlist_size
+                candidates, self.settings.monthly_shortlist_size
             )
-            data = [
-                {
-                    "chat_id": c.chat_id,
-                    "message_id": c.message_id,
-                    "date_iso": c.date_iso,
-                    "reaction_total": c.reaction_total,
-                    "reply_count": c.reply_count,
+            data: list[dict] = []
+            for idx, candidate in enumerate(shortlist):
+                item = {
+                    "chat_id": candidate.chat_id,
+                    "message_id": candidate.message_id,
+                    "date_iso": candidate.date_iso,
+                    "reaction_total": candidate.reaction_total,
+                    "reply_count": candidate.reply_count,
+                    "label": chr(ord("A") + idx) if idx < 26 else f"C{idx}",
                 }
-                for c in shortlist
-            ]
+                row = conn.execute(
+                    """
+                    SELECT archive_header_id, archive_candidate_id
+                    FROM messages WHERE chat_id = ? AND message_id = ?
+                    """,
+                    (candidate.chat_id, candidate.message_id),
+                ).fetchone()
+                if row is not None:
+                    item["archive_header_id"] = row["archive_header_id"]
+                    item["archive_candidate_id"] = row["archive_candidate_id"]
+                data.append(item)
             cur = conn.execute(
                 """
                 INSERT INTO monthly_runs
                     (year, month, status, shortlist_json, created_at_utc, updated_at_utc)
-                VALUES (?, ?, 'building', ?, ?, ?)
+                VALUES (?, ?, 'publishing', ?, ?, ?)
                 """,
                 (year, month, json.dumps(data), to_iso(now), to_iso(now)),
             )
@@ -164,7 +172,7 @@ class MonthlyService:
             rows = conn.execute(
                 """
                 SELECT id, status FROM monthly_runs
-                WHERE status IN ('building', 'publishing', 'tiebreak_pending')
+                WHERE status IN ('publishing', 'tiebreak_pending')
                 ORDER BY id
                 """
             ).fetchall()
@@ -178,100 +186,18 @@ class MonthlyService:
         run = self._get_run(run_id)
         if run is None:
             return
-        if run["status"] == "building":
-            ready = await self._archive_shortlist(run_id, now)
-            if not ready:
-                return
-            run = self._get_run(run_id)
-            if run is None:
-                return
         if run["status"] == "publishing":
             await self._publish_ranking_and_poll(run_id, now)
         elif run["status"] == "tiebreak_pending":
             await self._create_tiebreak(run_id, now)
 
-    async def _archive_shortlist(self, run_id: int, now: datetime) -> bool:
-        run = self._get_run(run_id)
-        if run is None:
-            return False
-        try:
-            data = json.loads(run["shortlist_json"] or "[]")
-        except (ValueError, TypeError):
-            data = []
-        if not isinstance(data, list):
-            data = []
-
-        kept: list[dict] = []
-        pending = False
-        for candidate in data:
-            chat_id = int(candidate["chat_id"])
-            message_id = int(candidate["message_id"])
-            with self.db.read() as conn:
-                msg = conn.execute(
-                    "SELECT archive_state FROM messages WHERE chat_id = ? AND message_id = ?",
-                    (chat_id, message_id),
-                ).fetchone()
-            if msg is not None and msg["archive_state"] == "archived":
-                kept.append(candidate)
-                continue
-            outcome = await self.archive.archive_message(
-                chat_id, message_id, reason="monthly"
-            )
-            if outcome.status in ("archived", "already"):
-                kept.append(candidate)
-            elif outcome.status in ("pending", "in_progress"):
-                pending = True
-                kept.append(candidate)
-            else:
-                logger.warning(
-                    "Candidato mensile escluso dalla shortlist: non archiviabile"
-                )
-
-        if pending:
-            self._update_run(
-                run_id,
-                shortlist_json=json.dumps(kept),
-                updated_at_utc=to_iso(now),
-            )
-            return False
-
-        # Registra i riferimenti ai post di archivio già presenti nel canale.
-        with self.db.read() as conn:
-            for candidate in kept:
-                row = conn.execute(
-                    """
-                    SELECT archive_header_id, archive_candidate_id
-                    FROM messages WHERE chat_id = ? AND message_id = ?
-                    """,
-                    (int(candidate["chat_id"]), int(candidate["message_id"])),
-                ).fetchone()
-                if row is not None:
-                    candidate["archive_header_id"] = row["archive_header_id"]
-                    candidate["archive_candidate_id"] = row["archive_candidate_id"]
-
-        # La lista è in ordine di classifica: etichette brevi e univoche A, B, ...
-        labelled: list[dict] = []
-        for idx, candidate in enumerate(kept):
-            item = dict(candidate)
-            item["label"] = chr(ord("A") + idx) if idx < 26 else f"C{idx}"
-            labelled.append(item)
-        self._update_run(
-            run_id,
-            status="publishing",
-            shortlist_json=json.dumps(labelled),
-            updated_at_utc=to_iso(now),
-        )
-        return True
-
     def _ranking_text(self, run: sqlite3.Row, shortlist: list[dict]) -> str:
         year = int(run["year"])
         month = int(run["month"])
         month_name = ITALIAN_MONTHS[month - 1]
-        lines = [
-            f"📊 <b>Classifica di {month_name} {year}</b> ({self.settings.timezone})"
-        ]
+        lines = [f"Classifica {month_name} {year}"]
         if not shortlist:
-            lines.append("Nessun candidato nel mese.")
+            lines.append("Nessun candidato")
             return "\n".join(lines)
 
         with self.db.read() as conn:
@@ -302,12 +228,10 @@ class MonthlyService:
                     f" · 💬 {int(candidate.get('reply_count', 0))}"
                 )
         if len(shortlist) < 2:
-            lines.append(
-                "Candidati insufficienti per creare il sondaggio (minimo 2)."
-            )
+            lines.append("Servono almeno 2 candidati per il sondaggio")
         else:
             lines.append(
-                f"Candidati al voto: {len(shortlist)} · durata {self.settings.monthly_vote_duration_hours} ore"
+                f"{len(shortlist)} candidati · voto aperto {self.settings.monthly_vote_duration_hours}h"
             )
         return "\n".join(lines)
 
@@ -340,7 +264,7 @@ class MonthlyService:
                     updated_at_utc=to_iso(now),
                 )
                 await self.notify_admins(
-                    f"Classifica mensile {int(run['year'])}-{int(run['month']):02d} non pubblicabile (codice {exc.code})."
+                    f"Classifica mensile {int(run['year'])}-{int(run['month']):02d} non pubblicabile (codice {exc.code})"
                 )
                 return
             self._update_run(
@@ -364,7 +288,7 @@ class MonthlyService:
         # Creazione sondaggio: marca prima per evitare invii doppi dopo un riavvio.
         self._update_run(run_id, status="creating_poll", updated_at_utc=to_iso(now))
         month_name = ITALIAN_MONTHS[int(run["month"]) - 1]
-        question = f"Messaggio del mese — {month_name.capitalize()} {int(run['year'])}"
+        question = f"Messaggio del mese · {month_name} {int(run['year'])}"
         options_meta: list[dict] = []
         for candidate in data:
             label = str(candidate["label"])
@@ -394,7 +318,7 @@ class MonthlyService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                f"Impossibile creare il sondaggio mensile (codice {exc.code})."
+                f"Impossibile creare il sondaggio mensile (codice {exc.code})"
             )
             return
 
@@ -437,7 +361,7 @@ class MonthlyService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                "Spareggio mensile non avviabile: sondaggio originale mancante."
+                "Spareggio mensile non avviabile: sondaggio originale mancante"
             )
             return
         options = get_options(poll_row)
@@ -450,7 +374,7 @@ class MonthlyService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                "Spareggio mensile non avviabile: conteggi non disponibili."
+                "Spareggio mensile non avviabile: conteggi non disponibili"
             )
             return
         top = max(int(c["voter_count"]) for c in counts)
@@ -473,7 +397,7 @@ class MonthlyService:
             run_id, status="creating_tiebreak", updated_at_utc=to_iso(now)
         )
         month_name = ITALIAN_MONTHS[int(run["month"]) - 1]
-        question = f"Spareggio — Messaggio del mese di {month_name} {int(run['year'])}"
+        question = f"Spareggio · Messaggio del mese {month_name} {int(run['year'])}"
         option_texts = [
             str(meta.get("text") or meta.get("label")) for meta in tied
         ]
@@ -494,7 +418,7 @@ class MonthlyService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                f"Impossibile creare lo spareggio mensile (codice {exc.code})."
+                f"Impossibile creare lo spareggio mensile (codice {exc.code})"
             )
             return
         close_at = now + timedelta(hours=self.settings.tiebreak_vote_hours)
@@ -538,7 +462,7 @@ class MonthlyService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                "Creazione sondaggio mensile interrotta da un riavvio: serve verifica manuale."
+                "Creazione sondaggio mensile interrotta da un riavvio: serve un admin"
             )
 
     async def _close_due_polls(self, now: datetime) -> None:
@@ -625,7 +549,7 @@ class MonthlyService:
                     (code, to_iso(now), int(poll_row["ref_id"])),
                 )
         await self.notify_admins(
-            f"Chiusura sondaggio mensile non riuscita (codice {code}): serve verifica manuale."
+            f"Chiusura sondaggio mensile non riuscita (codice {code}): serve un admin"
         )
 
     async def _resolve_poll(
@@ -719,10 +643,8 @@ class MonthlyService:
                     year = int(run["year"])
                     month = int(run["month"])
                     notify_text = (
-                        f"Parità persistente nella votazione mensile {year:04d}-{month:02d} "
-                        f"(candidati: {labels}). Nessun vincitore scelto. "
-                        f"Usa: /risolvi mensile {year:04d}-{month:02d} <ETICHETTA> "
-                        f"(es. /risolvi mensile {year:04d}-{month:02d} {first_label})."
+                        f"Parità mensile {year:04d}-{month:02d}: {labels}. "
+                        f"Risolvi con /risolvi mensile {year:04d}-{month:02d} {first_label}"
                     )
             else:
                 winner = tied[0]
@@ -783,18 +705,20 @@ class MonthlyService:
                 (year, month),
             ).fetchone()
         if run is None:
-            return f"❌ Nessuna votazione mensile trovata per {year:04d}-{month:02d}."
+            return f"Votazione mensile {year:04d}-{month:02d} non trovata"
+        if run["status"] == "resolved":
+            return "Già risolta"
         if run["status"] != "awaiting_admin" or run["error_code"] != "tiebreak_tie":
             return (
-                f"ℹ️ La votazione mensile {year:04d}-{month:02d} non è in attesa "
-                f"di una parità da risolvere (stato: {run['status']})."
+                f"Votazione mensile {year:04d}-{month:02d} non in attesa "
+                f"(stato: {run['status']})"
             )
         try:
             results = json.loads(run["results_json"] or "[]")
         except (ValueError, TypeError):
             results = []
         if not isinstance(results, list) or not results:
-            return "❌ Dati dei candidati non disponibili: risoluzione manuale necessaria."
+            return "Dati candidati mancanti"
         top = max(int(r.get("voter_count", 0)) for r in results if isinstance(r, dict))
         tied = [
             r
@@ -804,14 +728,9 @@ class MonthlyService:
         tied.sort(key=lambda r: str(r.get("label")))
         labels = [str(r.get("label")) for r in tied]
         if len(tied) < 2:
-            return (
-                f"ℹ️ La votazione mensile {year:04d}-{month:02d} non presenta "
-                "una parità in attesa."
-            )
+            return "Nessuna parità in attesa"
         if wanted not in labels:
-            return (
-                f"❌ Etichetta non valida. Candidati in parità: {', '.join(labels)}."
-            )
+            return f"Etichetta non valida: {' o '.join(labels)}"
         chosen = next(r for r in tied if str(r.get("label")) == wanted)
         rest = [
             r
@@ -841,14 +760,9 @@ class MonthlyService:
                 ),
             )
             if cur.rowcount != 1:
-                return (
-                    f"ℹ️ La votazione mensile {year:04d}-{month:02d} è già stata risolta."
-                )
+                return "Già risolta"
         await self._announce_winner(int(run["id"]), now)
-        return (
-            f"✅ Parità mensile {year:04d}-{month:02d} risolta: vince {wanted}. "
-            "Vincitore annunciato nel canale."
-        )
+        return f"Fatto: vince {wanted}"
 
     async def _announce_winner(self, run_id: int, now: datetime) -> None:
         run = self._get_run(run_id)
@@ -883,8 +797,8 @@ class MonthlyService:
         else:
             label_html = label
         text = (
-            f"🏆 <b>Messaggio del mese di {month_name} {int(run['year'])}</b>: "
-            f"{label_html} — {int(winner.get('voter_count', 0))} voti"
+            f"Messaggio del mese di {month_name} {int(run['year'])}: "
+            f"{label_html} ({int(winner.get('voter_count', 0))} voti)"
         )
         try:
             msg_id = await self.gateway.send_message(

@@ -54,6 +54,28 @@ CREATE TABLE IF NOT EXISTS reaction_counts (
         ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS bot_messages (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS banger_votes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    poll_id TEXT,
+    poll_message_id INTEGER,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    finalized_at_utc TEXT,
+    error_code TEXT,
+    UNIQUE (chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_banger_votes_status ON banger_votes(status);
+
 CREATE TABLE IF NOT EXISTS nomination_usage (
     month_key TEXT NOT NULL,
     user_hash TEXT NOT NULL,
@@ -204,8 +226,9 @@ class Database:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.executescript(SCHEMA)
-        # Migrazione di pulizia: la funzione promemoria è stata rimossa.
+        # Migrazioni di pulizia: funzioni/anteprime rimosse dalle versioni precedenti.
         self._conn.execute("DROP TABLE IF EXISTS reminders")
+        self._conn.execute("DROP TABLE IF EXISTS message_previews")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

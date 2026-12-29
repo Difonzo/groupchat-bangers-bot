@@ -16,6 +16,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from .archive import ArchiveService
+from .banger_votes import BangerVoteService
 from .config import Settings
 from .db import Database
 from .durations import DurationParseError, parse_duration_value
@@ -49,23 +50,25 @@ from .store import (
     ensure_placeholder,
     get_message,
     increment_reply_count,
+    is_bot_message,
     mark_update_processed,
+    record_bot_message,
     replace_reaction_counts,
     request_archive,
     upsert_observed_message,
 )
 from .timeutil import ensure_utc, format_local, from_iso, to_iso
-from .tournament import TournamentService
+from .tournament import TournamentService, short_round_name
 
 logger = logging.getLogger(__name__)
 
 ADMIN_PRIVATE_COMMANDS = ("stato", "votazioni", "risolvi", "sondaggio")
 HELP_TEXT = (
-    "Available commands:\n"
-    "/nomina (reply to a message) — archive it in the private channel\n"
-    "Admin commands: /stato, /votazioni, /risolvi, /sondaggio\n"
-    "This bot observes message metadata while active; selected messages and their context "
-    "are forwarded to the private channel. Message texts are not stored."
+    "Comandi:\n"
+    "/nomina — rispondi a un messaggio per archiviarlo nel canale\n"
+    "Admin: /stato /votazioni /risolvi /sondaggio\n"
+    "Il bot legge solo i metadati; i messaggi scelti finiscono nel canale privato. "
+    "I testi non vengono salvati."
 )
 
 
@@ -114,6 +117,7 @@ class UpdateProcessor:
         monthly: MonthlyService | None = None,
         tournament: TournamentService | None = None,
         manual_polls: ManualPollService | None = None,
+        banger_votes: BangerVoteService | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -123,6 +127,7 @@ class UpdateProcessor:
         self.monthly = monthly
         self.tournament = tournament
         self.manual_polls = manual_polls
+        self.banger_votes = banger_votes
         self.tz = ZoneInfo(settings.timezone)
         self.bot_username: str | None = None
 
@@ -166,7 +171,7 @@ class UpdateProcessor:
                             replies.append(
                                 _Reply(
                                     event.chat_id,
-                                    "Rispondi al messaggio da nominare scrivendo /nomina come risposta.",
+                                    "Rispondi a un messaggio con /nomina",
                                     event.topic_id,
                                 )
                             )
@@ -183,11 +188,19 @@ class UpdateProcessor:
                             )
                             row = get_message(conn, event.chat_id, target_id)
                             assert row is not None
-                            if row.archive_state == "archived":
+                            if row.archive_state in ("archived", "voting"):
                                 replies.append(
                                     _Reply(
                                         event.chat_id,
-                                        "ℹ️ Il messaggio è già archiviato nel canale.",
+                                        "Già archiviato",
+                                        event.topic_id,
+                                    )
+                                )
+                            elif row.archive_state == "rejected":
+                                replies.append(
+                                    _Reply(
+                                        event.chat_id,
+                                        "Già bocciato",
                                         event.topic_id,
                                     )
                                 )
@@ -209,9 +222,8 @@ class UpdateProcessor:
                                     replies.append(
                                         _Reply(
                                             event.chat_id,
-                                            "❌ Limite raggiunto: puoi usare /nomina al massimo "
-                                            f"{self.settings.monthly_nomination_limit} volte al mese. "
-                                            "Riprova il mese prossimo.",
+                                            f"Nomine del mese finite ({self.settings.monthly_nomination_limit}/{self.settings.monthly_nomination_limit}). "
+                                            "Si riparte il mese prossimo",
                                             event.topic_id,
                                         )
                                     )
@@ -258,24 +270,17 @@ class UpdateProcessor:
                 )
                 outcome = None
             if outcome is None:
-                text = "❌ Non è stato possibile archiviare il messaggio."
+                text = "Archiviazione fallita"
             elif outcome.status == "archived":
-                text = "✅ Messaggio archiviato nel canale."
-                if not outcome.complete:
-                    text += " Contesto parziale: alcuni messaggi non sono disponibili."
+                text = "Banger totale, inoltrato nel canale"
             elif outcome.status == "already":
-                text = "ℹ️ Il messaggio è già archiviato nel canale."
-                if outcome.complete is False:
-                    text += " Contesto parziale."
+                text = "Già archiviato"
             elif outcome.status in ("pending", "in_progress"):
                 # In attesa di retry o già in corso: nessun messaggio provvisorio
                 # destinato a restare appeso nella chat del gruppo.
                 text = ""
             else:
-                text = (
-                    "❌ Non è stato possibile archiviare il messaggio "
-                    "(potrebbe essere stato cancellato o non essere inoltrabbile)."
-                )
+                text = "Non riesco a inoltrarlo: cancellato o non inoltrabile"
             if text:
                 await self._send(event.chat_id, text, event.topic_id)
 
@@ -298,7 +303,7 @@ class UpdateProcessor:
         if cmd in ("stato", "votazioni"):
             if not is_config_admin:
                 await self._send(
-                    chat_id, "Comando riservato agli amministratori configurati.", topic_id
+                    chat_id, "Solo admin", topic_id
                 )
                 return
             text = (
@@ -313,7 +318,7 @@ class UpdateProcessor:
             if not is_config_admin:
                 await self._send(
                     chat_id,
-                    "Comando riservato agli amministratori configurati.",
+                    "Solo admin",
                     topic_id,
                 )
                 return
@@ -325,7 +330,7 @@ class UpdateProcessor:
             if not is_config_admin:
                 await self._send(
                     chat_id,
-                    "Comando riservato agli amministratori configurati.",
+                    "Solo admin",
                     topic_id,
                 )
                 return
@@ -371,9 +376,10 @@ class UpdateProcessor:
                 )
                 year = int(run["year"])
                 month = int(run["month"])
+                first = labels[0] if labels else "A"
                 lines.append(
-                    f"- Mensile {year:04d}-{month:02d}: candidati {', '.join(labels) or '?'} "
-                    f"→ /risolvi mensile {year:04d}-{month:02d} <ETICHETTA>"
+                    f"- Mensile {year:04d}-{month:02d}: {', '.join(labels) or '?'} "
+                    f"→ /risolvi mensile {year:04d}-{month:02d} {first}"
                 )
 
             match_rows = conn.execute(
@@ -414,10 +420,11 @@ class UpdateProcessor:
                 year = int(match["tournament_year"])
                 round_no = int(match["round_no"])
                 slot = int(match["slot"])
+                first = labels[0] if labels else "A"
                 lines.append(
-                    f"- Torneo {year}, turno {round_no} ({match['round_name']}), "
-                    f"sfida {slot}: candidati {', '.join(labels) or '?'} "
-                    f"→ /risolvi torneo {year} {round_no} {slot} <ETICHETTA>"
+                    f"- Torneo {year} · {short_round_name(str(match['round_name']))} "
+                    f"· Sfida {slot}: {', '.join(labels) or '?'} "
+                    f"→ /risolvi torneo {year} {round_no} {slot} {first}"
                 )
 
             manual_rows = conn.execute(
@@ -438,21 +445,20 @@ class UpdateProcessor:
                     [r for r in results if isinstance(r, dict)]
                 )
                 manual_id = int(manual["id"])
+                first = labels[0] if labels else "A"
                 lines.append(
-                    f"- Sondaggio manuale #{manual_id}: candidati "
-                    f"{', '.join(labels) or '?'} "
-                    f"→ /risolvi sondaggio {manual_id} <ETICHETTA>"
+                    f"- Sondaggio #{manual_id}: {', '.join(labels) or '?'} "
+                    f"→ /risolvi sondaggio {manual_id} {first}"
                 )
         if not lines:
-            return "✅ Nessuna parità in attesa di amministratore."
-        return "⚖️ Parità in attesa:\n" + "\n".join(lines)
+            return "Nessuna parità in attesa"
+        return "Parità in attesa:\n" + "\n".join(lines)
 
     async def _handle_sondaggio(self, args: str, now: datetime) -> str:
         if self.manual_polls is None:
-            return "❌ Servizio sondaggi manuali non disponibile."
+            return "Servizio non disponibile"
         usage = (
-            "Uso: /sondaggio [N] [durata] — es. /sondaggio, /sondaggio 8, "
-            "/sondaggio 8 24h (N tra 2 e 10; unità durata: m, h, g/d)."
+            "Uso: /sondaggio [N] [durata] · es. /sondaggio 5 24h"
         )
         tokens = args.split()
         if len(tokens) > 2:
@@ -471,10 +477,7 @@ class UpdateProcessor:
             else:
                 return usage
         if not (MANUAL_POLL_MIN_CANDIDATES <= count <= MANUAL_POLL_MAX_CANDIDATES):
-            return (
-                "❌ Numero di candidati non valido: usa un intero tra "
-                f"{MANUAL_POLL_MIN_CANDIDATES} e {MANUAL_POLL_MAX_CANDIDATES}."
-            )
+            return "Candidati: numero tra 2 e 10"
         if duration_token is not None:
             try:
                 duration = parse_duration_value(
@@ -483,19 +486,16 @@ class UpdateProcessor:
                     max_days=self.settings.manual_poll_max_days,
                 )
             except DurationParseError as exc:
-                return f"❌ {exc}"
+                return str(exc)
         return await self.manual_polls.start(count, duration, now)
 
     async def _handle_risolvi(self, args: str, now: datetime) -> str:
         if self.monthly is None or self.tournament is None:
-            return "❌ Servizio di risoluzione non disponibile."
+            return "Servizio non disponibile"
         tokens = args.split()
         usage = (
-            "Uso: /risolvi per elencare le parità in attesa;\n"
-            "/risolvi mensile <AAAA-MM> <ETICHETTA> (es. /risolvi mensile 2026-11 B);\n"
-            "/risolvi torneo <AAAA> <TURNO> <SFIDA> <ETICHETTA> "
-            "(es. /risolvi torneo 2026 2 1 A);\n"
-            "/risolvi sondaggio <ID> <ETICHETTA> (es. /risolvi sondaggio 1 B)."
+            "Uso: /risolvi per l'elenco · /risolvi mensile 2026-11 B · "
+            "/risolvi torneo 2026 2 1 A · /risolvi sondaggio 1 B"
         )
         if not tokens:
             return self._build_ties_text()
@@ -512,7 +512,7 @@ class UpdateProcessor:
             except ValueError:
                 return usage
             if not (1 <= month <= 12):
-                return "❌ Mese non valido. Formato: AAAA-MM (es. 2026-11)."
+                return "Mese non valido (AAAA-MM)"
             return await self.monthly.resolve_tie(year, month, tokens[2], now)
         if kind == "torneo":
             if len(tokens) != 5:
@@ -530,7 +530,7 @@ class UpdateProcessor:
             )
         if kind == "sondaggio":
             if self.manual_polls is None:
-                return "❌ Servizio sondaggi manuali non disponibile."
+                return "Servizio non disponibile"
             if len(tokens) != 3:
                 return usage
             try:
@@ -546,11 +546,20 @@ class UpdateProcessor:
 
     async def _send(self, chat_id: int, text: str, topic_id: int | None = None) -> None:
         try:
-            await self.gateway.send_message(
+            sent_id = await self.gateway.send_message(
                 chat_id, text, message_thread_id=topic_id
             )
         except GatewayError as exc:
             logger.warning("Invio risposta fallito: codice=%s", exc.code)
+            return
+        if chat_id == self.settings.source_group_id:
+            with self.db.transaction() as conn:
+                record_bot_message(
+                    conn,
+                    chat_id,
+                    sent_id,
+                    to_iso(ensure_utc(self.clock())),
+                )
 
     # ================================================================== reactions
     async def handle_reaction(self, event: ReactionEvent) -> None:
@@ -560,6 +569,8 @@ class UpdateProcessor:
         trigger = False
         with self.db.transaction() as conn:
             if not mark_update_processed(conn, event.update_id, now_iso):
+                return
+            if is_bot_message(conn, event.chat_id, event.message_id):
                 return
             ensure_placeholder(conn, event.chat_id, event.message_id, now_iso)
             total = apply_reaction_delta(
@@ -590,6 +601,8 @@ class UpdateProcessor:
         with self.db.transaction() as conn:
             if not mark_update_processed(conn, event.update_id, now_iso):
                 return
+            if is_bot_message(conn, event.chat_id, event.message_id):
+                return
             ensure_placeholder(conn, event.chat_id, event.message_id, now_iso)
             total = replace_reaction_counts(
                 conn, event.chat_id, event.message_id, event.counts
@@ -615,7 +628,8 @@ class UpdateProcessor:
 
     # ====================================================================== polls
     async def handle_poll(self, event: PollEvent) -> None:
-        now_iso = to_iso(ensure_utc(self.clock()))
+        now = ensure_utc(self.clock())
+        now_iso = to_iso(now)
         with self.db.transaction() as conn:
             if not mark_update_processed(conn, event.update_id, now_iso):
                 return
@@ -629,11 +643,12 @@ class UpdateProcessor:
                 is_closed=event.is_closed,
             )
             update_poll_snapshot(conn, event.poll_id, snapshot)
+        if self.banger_votes is not None:
+            await self.banger_votes.on_poll_update(event.poll_id, now)
 
     # =============================================================== admin texts
     def _build_status_text(self, now: datetime) -> str:
         with self.db.read() as conn:
-            total = conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
             observed = conn.execute(
                 "SELECT COUNT(*) AS n FROM messages WHERE observed = 1"
             ).fetchone()["n"]
@@ -649,6 +664,9 @@ class UpdateProcessor:
             open_polls = conn.execute(
                 "SELECT COUNT(*) AS n FROM polls WHERE status = 'open'"
             ).fetchone()["n"]
+            voting = conn.execute(
+                "SELECT COUNT(*) AS n FROM messages WHERE archive_state = 'voting'"
+            ).fetchone()["n"]
             tournaments = conn.execute(
                 "SELECT year, status FROM tournaments ORDER BY year DESC LIMIT 3"
             ).fetchall()
@@ -659,20 +677,20 @@ class UpdateProcessor:
                 """
             ).fetchone()["n"]
         lines = [
-            "🤖 Stato bot",
-            f"Ora locale: {format_local(now, self.tz)} ({self.settings.timezone})",
-            f"Messaggi osservati: {observed} (totali in DB: {total})",
-            f"Archiviati: {archived} · in attesa: {pending} · falliti: {failed}",
+            "Stato",
+            f"Ora: {format_local(now, self.tz, '%d/%m %H:%M')}",
+            f"Messaggi: {observed} · archiviati {archived} · in coda {pending} · falliti {failed}",
             f"Sondaggi aperti: {open_polls}",
-            f"Procedure mensili in corso: {monthly_open}",
+            f"In votazione: {voting}",
+            f"Mensili in corso: {monthly_open}",
         ]
         if tournaments:
             lines.append(
-                "Tornei recenti: "
+                "Tornei: "
                 + ", ".join(f"{r['year']} ({r['status']})" for r in tournaments)
             )
         else:
-            lines.append("Tornei recenti: nessuno")
+            lines.append("Tornei: nessuno")
         return "\n".join(lines)
 
     def _build_polls_text(self, now: datetime) -> str:
@@ -683,37 +701,40 @@ class UpdateProcessor:
             "tournament_tiebreak": "Spareggio torneo",
             "manual": "Sondaggio manuale",
             "manual_tiebreak": "Spareggio sondaggio manuale",
+            "banger": "Voto banger",
         }
         with self.db.read() as conn:
             open_rows = list_open_polls(conn)
             closed_rows = list_recent_closed_polls(conn, limit=5)
-        lines = ["🗳 Votazioni"]
+        lines = ["Sondaggi"]
         if not open_rows:
-            lines.append("Nessun sondaggio aperto.")
+            lines.append("Nessun sondaggio aperto")
         else:
             lines.append("Aperti:")
             for row in open_rows:
                 counts = get_counts(row)
-                count_text = ", ".join(
+                count_text = " ".join(
                     f"{c['label']}={c['voter_count']}" for c in counts
                 )
-                close_text = format_local(from_iso(row["close_at_utc"]), self.tz)
+                close_text = format_local(
+                    from_iso(row["close_at_utc"]), self.tz, "%d/%m %H:%M"
+                )
                 lines.append(
-                    f"- [{kind_labels.get(row['kind'], row['kind'])}] scade {close_text} · "
-                    f"votanti {row['total_voters'] or 0} · {count_text or 'nessun voto'}"
+                    f"- {kind_labels.get(row['kind'], row['kind'])} · chiude {close_text} · "
+                    f"{row['total_voters'] or 0} voti · {count_text or 'nessun voto'}"
                 )
         if closed_rows:
             lines.append("Ultimi chiusi:")
             for row in closed_rows:
                 counts = get_counts(row)
-                count_text = ", ".join(
+                count_text = " ".join(
                     f"{c['label']}={c['voter_count']}" for c in counts
                 )
                 closed_text = format_local(
-                    from_iso(row["closed_at_utc"]), self.tz
+                    from_iso(row["closed_at_utc"]), self.tz, "%d/%m %H:%M"
                 ) if row["closed_at_utc"] else "?"
                 lines.append(
-                    f"- [{kind_labels.get(row['kind'], row['kind'])}] chiuso {closed_text} · "
-                    f"votanti {row['total_voters'] or 0} · {count_text or 'nessun voto'}"
+                    f"- {kind_labels.get(row['kind'], row['kind'])} · chiuso {closed_text} · "
+                    f"{row['total_voters'] or 0} voti · {count_text or 'nessun voto'}"
                 )
         return "\n".join(lines)

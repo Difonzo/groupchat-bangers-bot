@@ -102,6 +102,27 @@ def mark_update_processed(conn: sqlite3.Connection, update_id: int, now_iso: str
     return cur.rowcount == 1
 
 
+def record_bot_message(
+    conn: sqlite3.Connection, chat_id: int, message_id: int, now_iso: str
+) -> None:
+    """Ricorda un messaggio inviato dal bot, così reaction e nomine lo ignorano."""
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO bot_messages (chat_id, message_id, created_at_utc)
+        VALUES (?, ?, ?)
+        """,
+        (int(chat_id), int(message_id), now_iso),
+    )
+
+
+def is_bot_message(conn: sqlite3.Connection, chat_id: int, message_id: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM bot_messages WHERE chat_id = ? AND message_id = ?",
+        (int(chat_id), int(message_id)),
+    ).fetchone()
+    return row is not None
+
+
 def get_message(
     conn: sqlite3.Connection, chat_id: int, message_id: int
 ) -> MessageRecord | None:
@@ -322,7 +343,7 @@ def request_archive(
     state = str(row["archive_state"])
     if state == "pending":
         return state
-    if state == "archived" or state == "sending":
+    if state in ("archived", "voting", "rejected", "sending"):
         return state
     if state == "none":
         conn.execute(

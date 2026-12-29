@@ -31,8 +31,11 @@ class Settings:
     private_channel_id: int
     timezone: str = DEFAULT_TIMEZONE
     auto_forward_reactions: int = 5
+    banger_vote_hours: int = 24
+    banger_approval_votes: int = 5
+    banger_rejection_votes: int = 5
     monthly_shortlist_size: int = 10
-    context_messages_before: int = 3
+    context_messages_before: int = 1
     context_messages_after: int = 3
     context_window_minutes: int = 5
     max_reply_chain_depth: int = 10
@@ -149,11 +152,26 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     auto_forward = _check_range(
         "AUTO_FORWARD_REACTIONS", _parse_int(env, "AUTO_FORWARD_REACTIONS", 5), 1
     )
+    banger_vote_hours = _check_range(
+        "BANGER_VOTE_HOURS", _parse_int(env, "BANGER_VOTE_HOURS", 24), 1, 47
+    )
+    banger_approval_votes = _check_range(
+        "BANGER_APPROVAL_VOTES",
+        _parse_int(env, "BANGER_APPROVAL_VOTES", 5),
+        1,
+        1000,
+    )
+    banger_rejection_votes = _check_range(
+        "BANGER_REJECTION_VOTES",
+        _parse_int(env, "BANGER_REJECTION_VOTES", 5),
+        1,
+        1000,
+    )
     shortlist = _check_range(
         "MONTHLY_SHORTLIST_SIZE", _parse_int(env, "MONTHLY_SHORTLIST_SIZE", 10), 2, 10
     )
     context_before = _check_range(
-        "CONTEXT_MESSAGES_BEFORE", _parse_int(env, "CONTEXT_MESSAGES_BEFORE", 3), 0, 50
+        "CONTEXT_MESSAGES_BEFORE", _parse_int(env, "CONTEXT_MESSAGES_BEFORE", 1), 0, 50
     )
     context_after = _check_range(
         "CONTEXT_MESSAGES_AFTER", _parse_int(env, "CONTEXT_MESSAGES_AFTER", 3), 0, 50
@@ -224,6 +242,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         private_channel_id=private_channel_id,
         timezone=timezone,
         auto_forward_reactions=auto_forward,
+        banger_vote_hours=banger_vote_hours,
+        banger_approval_votes=banger_approval_votes,
+        banger_rejection_votes=banger_rejection_votes,
         monthly_shortlist_size=shortlist,
         context_messages_before=context_before,
         context_messages_after=context_after,

@@ -150,7 +150,7 @@ async def test_failed_archive_resumes_same_block_without_duplicate_opening(
     assert len([t for t in texts if "Apri nel gruppo" in t]) == 1
     with runtime.db.read() as conn:
         row = get_message(conn, group, 95)
-        assert row.archive_state == "archived"
+        assert row.archive_state == "voting"
 
 
 async def test_failure_logs_do_not_include_message_id(runtime, gateway, clock, caplog):
@@ -210,7 +210,7 @@ async def test_archive_retryable_failure_resumes_without_duplicate_header(
     assert gateway.forwarded_ids() == [80, 81]
 
 
-async def test_nomination_manual_below_threshold_and_already_archived(
+async def test_nomination_manual_below_threshold_and_already_in_vote(
     runtime, gateway, clock
 ):
     base = ensure_utc(clock.now)
@@ -231,13 +231,13 @@ async def test_nomination_manual_below_threshold_and_already_archived(
         )
     )
     assert gateway.forwarded_ids() == [90]
-    assert "archiviato" in gateway.sent_to(group)[-1].text.lower()
+    assert gateway.sent_to(group)[-1].text == "Banger totale, inoltrato nel canale"
     with runtime.db.read() as conn:
         row = get_message(conn, group, 90)
-        assert row.archive_state == "archived"
+        assert row.archive_state == "voting"
         assert row.archive_reason == "manual"
         assert total_reactions(conn, group, 90) == 0
-    # Seconda nomina: già archiviato, nessun nuovo inoltro.
+    # Seconda nomina: già candidato al voto, nessun nuovo inoltro.
     await runtime.processor.handle_message(
         make_event(
             update_id=3,
@@ -274,8 +274,8 @@ async def test_nomination_prestart_message_partial_context(runtime, gateway, clo
     )
     assert gateway.forwarded_ids() == [900]
     text = gateway.sent_to(group)[-1].text
-    assert "archiviato" in text.lower()
-    assert "parziale" in text.lower()
+    # Anche con contesto parziale la risposta è la stessa della nomina normale.
+    assert text == "Banger totale, inoltrato nel canale"
     with runtime.db.read() as conn:
         row = get_message(conn, group, 900)
         assert row.observed == 0
@@ -313,7 +313,7 @@ async def test_nomination_retryable_leaves_no_hanging_notice(runtime, gateway, c
         assert get_message(conn, group, 90).archive_state == "pending"
     await runtime.archive.archive_pending()
     with runtime.db.read() as conn:
-        assert get_message(conn, group, 90).archive_state == "archived"
+        assert get_message(conn, group, 90).archive_state == "voting"
     assert not any("in corso" in m.text for m in gateway.sent_to(group))
 
     # Secondo: errore definitivo -> un solo messaggio finale di errore.
@@ -332,7 +332,7 @@ async def test_nomination_retryable_leaves_no_hanging_notice(runtime, gateway, c
     )
     replies = gateway.sent_to(group)
     assert len(replies) == 1
-    assert "Non è stato possibile archiviare" in replies[0].text
+    assert "Non riesco a inoltrarlo: cancellato o non inoltrabile" in replies[0].text
     assert "in corso" not in replies[0].text
 
 
@@ -355,7 +355,7 @@ async def test_startup_archives_message_already_at_configured_threshold(
     await restarted.recover_startup()
     with db.read() as conn:
         row = get_message(conn, group, 85)
-        assert row.archive_state == "archived"
+        assert row.archive_state == "voting"
         assert row.archive_reason == "auto"
     assert gateway.forwarded_ids() == [85]
 
@@ -372,6 +372,6 @@ async def test_nomination_command_without_reply(runtime, gateway, clock):
             command_text="/nomina",
         )
     )
-    assert "Rispondi al messaggio" in gateway.sent_to(group)[-1].text
+    assert gateway.sent_to(group)[-1].text == "Rispondi a un messaggio con /nomina"
     with runtime.db.read() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"] == 0

@@ -12,6 +12,9 @@ def test_valid_configuration_with_defaults(base_env):
     settings = load_settings(base_env)
     assert settings.timezone == "Europe/Rome"
     assert settings.auto_forward_reactions == 5
+    assert settings.banger_vote_hours == 24
+    assert settings.banger_approval_votes == 5
+    assert settings.banger_rejection_votes == 5
     assert settings.monthly_shortlist_size == 10
     assert settings.source_group_id == -1001111111111
     assert settings.private_channel_id == -1002222222222
@@ -69,6 +72,12 @@ def test_removed_reminder_variables_are_not_required(base_env):
     [
         ("TIMEZONE", "Marte/Olympus"),
         ("AUTO_FORWARD_REACTIONS", "0"),
+        ("BANGER_VOTE_HOURS", "0"),
+        ("BANGER_VOTE_HOURS", "48"),
+        ("BANGER_APPROVAL_VOTES", "0"),
+        ("BANGER_APPROVAL_VOTES", "1001"),
+        ("BANGER_REJECTION_VOTES", "0"),
+        ("BANGER_REJECTION_VOTES", "1001"),
         ("MONTHLY_SHORTLIST_SIZE", "11"),
         ("MONTHLY_SHORTLIST_SIZE", "1"),
         ("MONTHLY_NOMINATION_LIMIT", "-1"),

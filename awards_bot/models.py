@@ -58,6 +58,7 @@ class PollEvent:
 class ForwardResult:
     channel_message_id: int
     original_date_utc: datetime | None
+    preview: str | None = None
 
 
 @dataclass(frozen=True)

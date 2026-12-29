@@ -63,6 +63,13 @@ def round_name_for_matches(matches_in_round: int) -> str:
     return "Finale"
 
 
+def short_round_name(name: str) -> str:
+    return {
+        "Ottavi di finale": "Ottavi",
+        "Quarti di finale": "Quarti",
+    }.get(name, name)
+
+
 def seed_order(bracket_size: int) -> list[int]:
     """Ordine di posizioni del tabellone per il seeding standard."""
     if bracket_size <= 1:
@@ -443,8 +450,8 @@ class TournamentService:
 
     async def _post_not_held(self, year: int, participants: int) -> None:
         text = (
-            f"🏆 <b>Torneo annuale {year}</b>\n"
-            f"Candidati sufficienti non disponibili ({participants}): il torneo non viene organizzato."
+            f"Torneo {year} non organizzato: "
+            f"candidati insufficienti ({participants})"
         )
         try:
             await self.gateway.send_message(
@@ -464,14 +471,16 @@ class TournamentService:
         size = int(tournament["bracket_size"])
         total_rounds = size.bit_length() - 1
         lines = [
-            f"🏆 <b>Torneo annuale {year}</b>",
-            f"Partecipanti: {n} · Tabellone: {size} · Turni: {total_rounds}",
+            f"Torneo {year}",
+            f"{n} messaggi · {total_rounds} turni",
         ]
         if n < size:
             lines.append(
-                f"Tabellone ridotto: {size - n} passaggi diretti al primo turno."
+                f"Tabellone ridotto: {size - n} passaggi diretti al primo turno"
             )
-        lines.append("Ogni sfida è un sondaggio anonimo a scelta singola; in caso di parità si va allo spareggio.")
+        lines.append(
+            "Sondaggi anonimi, un voto a testa. Parità → spareggio"
+        )
         text = "\n".join(lines)
         try:
             msg_id = await self.gateway.send_message(
@@ -517,7 +526,7 @@ class TournamentService:
                 int(match["id"]),
                 "poll_creation_interrupted",
                 now,
-                "Creazione sondaggio del torneo interrotta da un riavvio: serve verifica manuale.",
+                "Creazione sondaggio del torneo interrotta da un riavvio: serve un admin",
             )
         if stuck:
             return
@@ -672,7 +681,7 @@ class TournamentService:
                         match_id,
                         "archive_failed",
                         now,
-                        "Torneo: archiviazione di un candidato non riuscita. Serve verifica manuale.",
+                        "Torneo: archiviazione di un candidato non riuscita. Serve un admin",
                     )
                     return
 
@@ -682,10 +691,11 @@ class TournamentService:
                     line_b = self._candidate_line(conn, tournament_id, seed_b, "🅱️")
                 text = "\n".join(
                     [
-                        f"🏆 <b>Torneo {int(self._get_tournament(tournament_id)['year'])} · {round_name} · Sfida {int(match['slot'])}/{total_matches}</b>",
+                        f"Torneo {int(self._get_tournament(tournament_id)['year'])} · "
+                        f"{short_round_name(round_name)} · Sfida {int(match['slot'])}/{total_matches}",
                         line_a,
                         line_b,
-                        "Sondaggio anonimo a scelta singola. In caso di parità si va allo spareggio.",
+                        "Vota A o B · parità → spareggio",
                     ]
                 )
                 try:
@@ -702,7 +712,7 @@ class TournamentService:
                         match_id,
                         exc.code,
                         now,
-                        "Torneo: impossibile pubblicare una sfida. Serve verifica manuale.",
+                        "Torneo: impossibile pubblicare una sfida. Serve un admin",
                     )
                     return
                 self._update_match(
@@ -749,8 +759,8 @@ class TournamentService:
             tournament_row = self._get_tournament(tournament_id)
             assert tournament_row is not None
             question = (
-                f"Torneo {int(tournament_row['year'])} · {round_name} · "
-                f"Sfida {int(match['slot'])}: A o B?"
+                f"Torneo {int(tournament_row['year'])} · {short_round_name(round_name)} · "
+                f"Sfida {int(match['slot'])}"
             )
             try:
                 sent = await self.gateway.send_poll(
@@ -769,7 +779,7 @@ class TournamentService:
                     match_id,
                     exc.code,
                     now,
-                    "Torneo: impossibile creare un sondaggio. Serve verifica manuale.",
+                    "Torneo: impossibile creare un sondaggio. Serve un admin",
                 )
                 return
             with self.db.transaction() as conn:
@@ -893,7 +903,7 @@ class TournamentService:
             int(match["id"]),
             code,
             now,
-            f"Torneo: chiusura sondaggio non riuscita (codice {code}). Serve verifica manuale.",
+            f"Torneo: chiusura sondaggio non riuscita (codice {code}). Serve un admin",
         )
 
     async def _resolve_poll(self, kind: str, poll_row: sqlite3.Row, now: datetime) -> None:
@@ -964,11 +974,9 @@ class TournamentService:
                 "tiebreak_tie",
                 now,
                 (
-                    f"Torneo {year}: parità persistente nello spareggio "
-                    f"({round_name}, sfida {slot}; candidati: {labels}). "
-                    f"Nessun vincitore scelto. Usa: /risolvi torneo {year} "
-                    f"{round_no} {slot} <ETICHETTA> "
-                    f"(es. /risolvi torneo {year} {round_no} {slot} {first_label})."
+                    f"Parità torneo {year} · {short_round_name(round_name)} · "
+                    f"Sfida {slot}: {labels}. "
+                    f"Risolvi con /risolvi torneo {year} {round_no} {slot} {first_label}"
                 ),
             )
             return
@@ -999,7 +1007,7 @@ class TournamentService:
                 match_id,
                 "missing_poll",
                 now,
-                "Torneo: spareggio non avviabile per dati mancanti. Serve verifica manuale.",
+                "Torneo: spareggio non avviabile per dati mancanti. Serve un admin",
             )
             return
         options = get_options(poll_row)
@@ -1011,7 +1019,7 @@ class TournamentService:
                 match_id,
                 "missing_counts",
                 now,
-                "Torneo: spareggio non avviabile per conteggi mancanti. Serve verifica manuale.",
+                "Torneo: spareggio non avviabile per conteggi mancanti. Serve un admin",
             )
             return
         top = max(int(c["voter_count"]) for c in counts)
@@ -1031,7 +1039,7 @@ class TournamentService:
                 match_id,
                 "missing_tie",
                 now,
-                "Torneo: spareggio non determinabile. Serve verifica manuale.",
+                "Torneo: spareggio non determinabile. Serve un admin",
             )
             return
         self._update_match(
@@ -1040,8 +1048,8 @@ class TournamentService:
         tournament = self._get_tournament(tournament_id)
         assert tournament is not None
         question = (
-            f"Spareggio — Torneo {int(tournament['year'])} · {rnd['name']} · "
-            f"Sfida {int(match['slot'])}"
+            f"Spareggio · Torneo {int(tournament['year'])} · "
+            f"{short_round_name(str(rnd['name']))} · Sfida {int(match['slot'])}"
         )
         option_texts = [str(meta.get("text") or meta.get("label")) for meta in tied]
         channel_id = self.settings.private_channel_id
@@ -1060,7 +1068,7 @@ class TournamentService:
                 match_id,
                 exc.code,
                 now,
-                f"Torneo: impossibile creare uno spareggio (codice {exc.code}). Serve verifica manuale.",
+                f"Torneo: impossibile creare uno spareggio (codice {exc.code}). Serve un admin",
             )
             return
         close_at = now + timedelta(hours=self.settings.tiebreak_vote_hours)
@@ -1199,7 +1207,7 @@ class TournamentService:
                 "SELECT * FROM tournaments WHERE year = ?", (year,)
             ).fetchone()
             if tournament is None:
-                return f"❌ Nessun torneo trovato per l'anno {year}."
+                return f"Torneo {year} non trovato"
             tournament_id = int(tournament["id"])
             rnd = conn.execute(
                 "SELECT * FROM tournament_rounds WHERE tournament_id = ? AND round_no = ?",
@@ -1214,12 +1222,15 @@ class TournamentService:
             ).fetchone()
             if rnd is None or match is None:
                 return (
-                    f"❌ Sfida {slot} del turno {round_no} non trovata per il torneo {year}."
+                    f"Sfida {slot} del turno {round_no} non trovata "
+                    f"(torneo {year})"
                 )
+            if match["status"] == "completed":
+                return "Già risolta"
             if match["status"] != "awaiting_admin" or match["error_code"] != "tiebreak_tie":
                 return (
-                    f"ℹ️ La sfida {slot} del turno {round_no} ({rnd['name']}) non è "
-                    f"in attesa di una parità da risolvere (stato: {match['status']})."
+                    f"Sfida {slot} del turno {round_no} non in attesa "
+                    f"(stato: {match['status']})"
                 )
             tb_poll = get_poll_by_poll_id(conn, str(match["tiebreak_poll_id"] or ""))
             options = get_options(tb_poll) if tb_poll is not None else []
@@ -1240,25 +1251,21 @@ class TournamentService:
             if isinstance(parsed, list):
                 results = [dict(r) for r in parsed if isinstance(r, dict)]
         if not results:
-            return (
-                "❌ Dati della sfida non disponibili: risoluzione manuale necessaria."
-            )
+            return "Dati sfida mancanti"
 
         top = max(int(r.get("voter_count", 0)) for r in results)
         tied = [r for r in results if int(r.get("voter_count", 0)) == top]
         tied.sort(key=lambda r: str(r.get("label")))
         labels = [str(r.get("label")) for r in tied]
         if len(tied) < 2:
-            return "ℹ️ La sfida non presenta una parità in attesa."
+            return "Nessuna parità in attesa"
         if wanted not in labels:
-            return (
-                f"❌ Etichetta non valida. Candidati in parità: {', '.join(labels)}."
-            )
+            return f"Etichetta non valida: {' o '.join(labels)}"
         chosen = next(r for r in tied if str(r.get("label")) == wanted)
         try:
             chosen_seed = int(chosen["seed"])
         except (KeyError, TypeError, ValueError):
-            return "❌ Impossibile determinare il candidato scelto: dati incompleti."
+            return "Dati candidato mancanti"
         rest = [
             r
             for r in results
@@ -1285,7 +1292,7 @@ class TournamentService:
                 ),
             )
             if cur.rowcount != 1:
-                return "ℹ️ La sfida è già stata risolta."
+                return "Già risolta"
             remaining = int(
                 conn.execute(
                     """
@@ -1311,21 +1318,16 @@ class TournamentService:
                     (tournament_id, round_no),
                 )
         if remaining > 0:
-            return (
-                f"✅ Parità risolta nella sfida {slot} del turno {round_no} ({rnd['name']}): "
-                f"vince {wanted}. Sfide ancora in attesa di amministratore: {remaining}."
-            )
+            plural = "resta 1 sfida in attesa" if remaining == 1 else f"restano {remaining} sfide in attesa"
+            return f"Fatto: vince {wanted} · {plural}"
         await self.tick(now)
         after = self._get_tournament(tournament_id)
-        suffix = (
-            " Torneo concluso: campione annunciato nel canale."
+        state = (
+            "torneo concluso"
             if after is not None and after["status"] == "completed"
-            else " Torneo fatto ripartire."
+            else "torneo ripartito"
         )
-        return (
-            f"✅ Parità risolta nella sfida {slot} del turno {round_no} ({rnd['name']}): "
-            f"vince {wanted}.{suffix}"
-        )
+        return f"Fatto: vince {wanted} · {state}"
 
     async def _announce_champion(self, tournament_id: int, now: datetime) -> None:
         tournament = self._get_tournament(tournament_id)
@@ -1341,7 +1343,7 @@ class TournamentService:
         if row is not None:
             if row["date_utc"]:
                 try:
-                    date_text = from_iso(row["date_utc"]).astimezone(self.tz).strftime("%d/%m/%Y")
+                    date_text = from_iso(row["date_utc"]).astimezone(self.tz).strftime("%d/%m")
                 except ValueError:
                     pass
             if row["archive_header_id"] is not None:
@@ -1350,7 +1352,7 @@ class TournamentService:
                 )
                 link_part = f' · <a href="{link}">archivio</a>'
         text = (
-            f"🏆 <b>Torneo annuale {int(tournament['year'])}</b> — Campione: "
+            f"Campione {int(tournament['year'])}: "
             f"messaggio del {date_text}{link_part}"
         )
         try:

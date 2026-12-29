@@ -19,12 +19,14 @@ from .context import build_context_plan
 from .db import Database
 from .gateway import Gateway
 from .models import GatewayError
+from .preview_cache import PreviewCache
 from .store import (
+    ensure_placeholder,
     get_message,
+    is_bot_message,
     pending_archive_messages,
     request_archive,
     update_archive_fields,
-    ensure_placeholder,
 )
 from .links import message_link
 from .timeutil import to_iso
@@ -32,7 +34,7 @@ from .timeutil import to_iso
 logger = logging.getLogger(__name__)
 
 SEPARATOR_HALF = "-" * 16
-INCOMPLETE_NOTE = "⚠️ Contesto incompleto: alcuni messaggi non sono stati inoltrati."
+INCOMPLETE_NOTE = "Contesto incompleto"
 
 
 @dataclass(frozen=True)
@@ -48,11 +50,13 @@ class ArchiveService:
         db: Database,
         gateway: Gateway,
         clock: Callable[[], datetime],
+        preview_cache: PreviewCache | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.gateway = gateway
         self.clock = clock
+        self.preview_cache = preview_cache
 
     # ------------------------------------------------------------------ utils
     def _record_opening_separator(
@@ -151,6 +155,10 @@ class ArchiveService:
                 SELECT m.chat_id, m.message_id
                 FROM messages m
                 WHERE m.archive_state = 'none'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM bot_messages b
+                      WHERE b.chat_id = m.chat_id AND b.message_id = m.message_id
+                  )
                   AND COALESCE((
                       SELECT SUM(r.count) FROM reaction_counts r
                       WHERE r.chat_id = m.chat_id AND r.message_id = m.message_id
@@ -170,16 +178,20 @@ class ArchiveService:
     ) -> ArchiveOutcome:
         now_iso = to_iso(self.clock())
         with self.db.transaction() as conn:
+            if is_bot_message(conn, chat_id, message_id):
+                return ArchiveOutcome(status="failed")
             row = get_message(conn, chat_id, message_id)
             if row is None:
                 ensure_placeholder(conn, chat_id, message_id, now_iso)
                 row = get_message(conn, chat_id, message_id)
             assert row is not None
-            if row.archive_state == "archived":
+            if row.archive_state in ("archived", "voting"):
                 return ArchiveOutcome(
                     status="already",
                     complete=bool(row.archive_context_complete),
                 )
+            if row.archive_state == "rejected":
+                return ArchiveOutcome(status="failed")
             if row.archive_state == "sending":
                 return ArchiveOutcome(status="in_progress")
             if row.archive_state != "pending":
@@ -216,10 +228,21 @@ class ArchiveService:
             row = get_message(conn, chat_id, message_id)
             if row is None:
                 return ArchiveOutcome(status="failed")
-            if row.archive_state == "archived":
+            if is_bot_message(conn, chat_id, message_id):
+                update_archive_fields(
+                    conn,
+                    chat_id,
+                    message_id,
+                    archive_state="failed",
+                    archive_error_code="bot_message",
+                )
+                return ArchiveOutcome(status="failed")
+            if row.archive_state in ("archived", "voting"):
                 return ArchiveOutcome(
                     status="already", complete=bool(row.archive_context_complete)
                 )
+            if row.archive_state == "rejected":
+                return ArchiveOutcome(status="failed")
             if row.archive_state != "pending":
                 return ArchiveOutcome(status="in_progress")
 
@@ -333,6 +356,8 @@ class ArchiveService:
                 self._save_plan(chat_id, message_id, plan)
                 continue
             posts[orig_id] = result.channel_message_id
+            if is_candidate and result.preview and self.preview_cache is not None:
+                self.preview_cache.put(chat_id, orig_id, result.preview)
             self._record_post(
                 chat_id,
                 message_id,
@@ -344,10 +369,15 @@ class ArchiveService:
 
         # 3. Nota di contesto incompleto (in coda al blocco)
         if incomplete and not plan.get("note_sent"):
+            note_id: int | None = None
             try:
-                await self.gateway.send_message(channel_id, INCOMPLETE_NOTE)
+                note_id = await self.gateway.send_message(
+                    channel_id, INCOMPLETE_NOTE
+                )
             except GatewayError as exc:
                 logger.warning("Nota contesto incompleto non inviata: %s", exc.code)
+            if note_id is not None:
+                plan["note_channel_message_id"] = int(note_id)
             plan["note_sent"] = True
             plan["incomplete"] = True
             self._save_plan(chat_id, message_id, plan)
@@ -360,11 +390,16 @@ class ArchiveService:
                 return ArchiveOutcome(status="failed")
             final_posts = row.posts
             final_posts.update(posts)
+            final_state = (
+                "voting"
+                if row.archive_reason in ("auto", "manual")
+                else "archived"
+            )
             update_archive_fields(
                 conn,
                 chat_id,
                 message_id,
-                archive_state="archived",
+                archive_state=final_state,
                 archived_at=final_iso,
                 archive_context_complete=0 if incomplete else 1,
                 archive_posts_json=json.dumps(final_posts),

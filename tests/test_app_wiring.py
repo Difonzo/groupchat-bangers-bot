@@ -183,7 +183,7 @@ async def test_configure_bot_commands_survives_failures(settings):
     assert bot.calls == 1 + 2 * len(settings.admin_user_ids)
 
 
-async def test_help_alias_responds_in_english(runtime, gateway, clock):
+async def test_help_alias_responds(runtime, gateway, clock):
     group = runtime.settings.source_group_id
     await runtime.processor.handle_message(
         make_event(
@@ -196,7 +196,7 @@ async def test_help_alias_responds_in_english(runtime, gateway, clock):
         )
     )
     reply = gateway.sent_to(group)[-1].text
-    assert "Available commands" in reply
+    assert reply.startswith("Comandi:\n")
     assert "/nomina" in reply
     # Anche un utente normale in privato può usare /help.
     await runtime.processor.handle_message(
@@ -209,7 +209,7 @@ async def test_help_alias_responds_in_english(runtime, gateway, clock):
             command_text="/help",
         )
     )
-    assert "Available commands" in gateway.sent_to(501)[-1].text
+    assert gateway.sent_to(501)[-1].text.startswith("Comandi:\n")
 
 
 def test_build_poll_event():
@@ -310,6 +310,6 @@ async def test_startup_recovers_inflight_archive_without_duplicate_header(
     await restarted.recover_startup()
     with db.read() as conn:
         row = get_message(conn, group, 10)
-        assert row.archive_state == "archived"
+        assert row.archive_state == "voting"
     assert len(dash_lines(gateway.channel_texts())) == 1  # nessun duplicato, nessuna chiusura
     assert gateway.forwarded_ids() == [10]

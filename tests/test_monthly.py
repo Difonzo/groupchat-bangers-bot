@@ -57,7 +57,7 @@ def seed_message(
             )
 
 
-async def test_monthly_tick_builds_ranking_archives_fallback_and_creates_poll(
+async def test_monthly_tick_uses_only_archived_candidates_and_creates_poll(
     runtime, gateway, clock
 ):
     now = datetime(2026, 11, 30, 23, 5, tzinfo=UTC)  # 1 dicembre 00:05 Europe/Rome
@@ -77,26 +77,26 @@ async def test_monthly_tick_builds_ranking_archives_fallback_and_creates_poll(
         assert run is not None
         assert run["status"] == "poll_open"
         shortlist = json.loads(run["shortlist_json"])
-        assert [c["message_id"] for c in shortlist] == [1, 2, 3, 4, 5, 7]
-        assert [c["label"] for c in shortlist] == ["A", "B", "C", "D", "E", "F"]
+        assert [c["message_id"] for c in shortlist] == [1, 2, 7]
+        assert [c["label"] for c in shortlist] == ["A", "B", "C"]
         assert run["poll_id"] is not None
-        # fallback non archiviati sono stati archiviati; già archiviati non reinviati
-        for mid in (3, 4, 5):
+        # I messaggi non archiviati non entrano nella shortlist e non vengono inoltrati.
+        for mid in (3, 4, 5, 6):
             row = conn.execute("SELECT archive_state FROM messages WHERE message_id = ?", (mid,)).fetchone()
-            assert row["archive_state"] == "archived"
-    assert gateway.forwarded_ids() == [3, 4, 5]
+            assert row["archive_state"] == "none"
+    assert gateway.forwarded_ids() == []
     assert len(gateway.poll_posts) == 1
     chat_id, message_id, poll_id, question = gateway.poll_posts[0]
     assert chat_id == CHANNEL
     poll = gateway.polls[poll_id]
-    assert len(poll.options) == 6
+    assert len(poll.options) == 3
     assert poll.options[0] == "A · 10/11"
-    assert "Novembre 2026" in question
-    ranking = [t for t in gateway.channel_texts() if "Classifica di novembre 2026" in t]
+    assert "novembre 2026" in question
+    ranking = [t for t in gateway.channel_texts() if "Classifica novembre 2026" in t]
     assert len(ranking) == 1
     assert "1. " in ranking[0] and "A" in ranking[0]
     assert "https://t.me/c/2222222222/500" in ranking[0]
-    assert "Candidati al voto: 6" in ranking[0]
+    assert "3 candidati · voto aperto 24h" in ranking[0]
     with runtime.db.read() as conn:
         poll_row = get_poll_by_poll_id(conn, poll_id)
         assert poll_row["kind"] == "monthly"
@@ -108,7 +108,7 @@ async def test_monthly_tick_builds_ranking_archives_fallback_and_creates_poll(
     await runtime.monthly.tick(now + timedelta(minutes=1))
     assert len(gateway.poll_posts) == 1
     assert len(gateway.channel_texts()) == channel_count
-    assert gateway.forwarded_ids() == [3, 4, 5]
+    assert gateway.forwarded_ids() == []
 
 
 async def test_monthly_poll_close_unique_winner_and_restart(runtime, gateway, clock):
@@ -160,8 +160,8 @@ async def test_monthly_fewer_than_two_candidates_publishes_ranking_no_poll(
         assert run["ranking_channel_message_id"] is not None
     assert gateway.poll_posts == []
     texts = gateway.channel_texts()
-    assert any("Classifica di novembre 2026" in t for t in texts)
-    assert any("Candidati insufficienti" in t for t in texts)
+    assert any("Classifica novembre 2026" in t for t in texts)
+    assert any("Servono almeno 2 candidati per il sondaggio" in t for t in texts)
     await runtime.monthly.tick(now + timedelta(minutes=5))
     assert len(gateway.channel_texts()) == len(texts)
 
@@ -235,7 +235,7 @@ async def test_monthly_persistent_tie_attempts_admin_not_random_winner(
         assert run["error_code"] == "tiebreak_tie"
     # Amministratori avvisati in privato.
     admin_messages = gateway.sent_to(9001) + gateway.sent_to(9002)
-    assert any("Parità persistente" in m.text for m in admin_messages)
+    assert any("Parità mensile 2026-11" in m.text for m in admin_messages)
     # Nessun nuovo sondaggio o annuncio di vincitore.
     assert len(gateway.poll_posts) == 2
     assert not any("Messaggio del mese di novembre 2026" in t for t in gateway.channel_texts())
@@ -254,13 +254,13 @@ async def test_monthly_retryable_poll_failure_retries_without_duplicates(
         run = conn.execute("SELECT * FROM monthly_runs WHERE year = 2026 AND month = 11").fetchone()
         assert run["status"] == "publishing"
         assert run["poll_id"] is None
-    ranking_count = len([t for t in gateway.channel_texts() if "Classifica di novembre 2026" in t])
+    ranking_count = len([t for t in gateway.channel_texts() if "Classifica novembre 2026" in t])
     assert ranking_count == 1
     await runtime.monthly.tick(now + timedelta(seconds=5))
     with runtime.db.read() as conn:
         run = conn.execute("SELECT * FROM monthly_runs WHERE year = 2026 AND month = 11").fetchone()
         assert run["status"] == "poll_open"
-    assert len([t for t in gateway.channel_texts() if "Classifica di novembre 2026" in t]) == 1
+    assert len([t for t in gateway.channel_texts() if "Classifica novembre 2026" in t]) == 1
     assert len(gateway.poll_posts) == 1
 
 
@@ -296,7 +296,7 @@ async def test_risolvi_monthly_persistent_tie(runtime, gateway, clock):
     await runtime.processor.handle_message(
         make_event(update_id=501, chat_id=group, message_id=900, date=clock.now, user_id=501, command_text="/risolvi mensile 2026-11 B")
     )
-    assert "riservato" in gateway.sent_to(group)[-1].text
+    assert "Solo admin" in gateway.sent_to(group)[-1].text
 
     # Elenco parità in attesa.
     await runtime.processor.handle_message(
@@ -311,14 +311,13 @@ async def test_risolvi_monthly_persistent_tie(runtime, gateway, clock):
         make_event(update_id=503, chat_id=group, message_id=902, date=clock.now, user_id=9001, command_text="/risolvi mensile 2026-11 Z")
     )
     invalid_text = gateway.sent_to(group)[-1].text
-    assert "Etichetta non valida" in invalid_text
-    assert "A, B" in invalid_text
+    assert invalid_text == "Etichetta non valida: A o B"
 
     # Risoluzione valida (etichetta minuscola accettata).
     await runtime.processor.handle_message(
         make_event(update_id=504, chat_id=group, message_id=903, date=clock.now, user_id=9001, command_text="/risolvi mensile 2026-11 b")
     )
-    assert "Parità mensile 2026-11 risolta: vince B" in gateway.sent_to(group)[-1].text
+    assert gateway.sent_to(group)[-1].text == "Fatto: vince B"
     with runtime.db.read() as conn:
         run = conn.execute("SELECT * FROM monthly_runs WHERE year = 2026 AND month = 11").fetchone()
         assert run["status"] == "resolved"
@@ -334,6 +333,6 @@ async def test_risolvi_monthly_persistent_tie(runtime, gateway, clock):
     await runtime.processor.handle_message(
         make_event(update_id=505, chat_id=group, message_id=904, date=clock.now, user_id=9001, command_text="/risolvi mensile 2026-11 A")
     )
-    assert "non è in attesa" in gateway.sent_to(group)[-1].text
+    assert gateway.sent_to(group)[-1].text == "Già risolta"
     with runtime.db.read() as conn:
         assert conn.execute("SELECT winner_message_id FROM monthly_runs WHERE year = 2026 AND month = 11").fetchone()["winner_message_id"] == 2

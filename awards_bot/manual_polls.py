@@ -18,8 +18,9 @@ from zoneinfo import ZoneInfo
 from .config import Settings
 from .db import Database
 from .gateway import Gateway
-from .links import channel_message_link
+from .links import channel_message_link, message_link
 from .models import GatewayError
+from .preview_cache import PreviewCache
 from .polls import (
     due_open_polls,
     get_counts,
@@ -37,7 +38,6 @@ NotifyAdmins = Callable[[str], Awaitable[None]]
 _MANUAL_FIELDS = frozenset(
     {
         "status",
-        "listing_channel_message_id",
         "result_channel_message_id",
         "poll_id",
         "poll_message_id",
@@ -56,24 +56,7 @@ _MANUAL_FIELDS = frozenset(
 MANUAL_POLL_MIN_CANDIDATES = 2
 MANUAL_POLL_MAX_CANDIDATES = 10
 MANUAL_POLL_DEFAULT_CANDIDATES = 5
-
-
-def format_duration_short(seconds: int) -> str:
-    total = int(seconds)
-    if 0 < total <= 86400 and total % 86400 == 0:
-        # 24 ore si leggono meglio come "24h" che come "1g".
-        return f"{total // 3600}h"
-    parts: list[str] = []
-    days, remaining = divmod(total, 86400)
-    hours, remaining = divmod(remaining, 3600)
-    minutes = remaining // 60
-    if days:
-        parts.append(f"{days}g")
-    if hours:
-        parts.append(f"{hours}h")
-    if minutes:
-        parts.append(f"{minutes}m")
-    return " ".join(parts) or "0m"
+MAX_POLL_OPTION_CHARS = 100
 
 
 class ManualPollService:
@@ -84,12 +67,14 @@ class ManualPollService:
         gateway: Gateway,
         clock: Callable[[], datetime],
         notify_admins: NotifyAdmins,
+        preview_cache: PreviewCache | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.gateway = gateway
         self.clock = clock
         self.notify_admins = notify_admins
+        self.preview_cache = preview_cache or PreviewCache()
         self.tz = ZoneInfo(settings.timezone)
 
     # ------------------------------------------------------------------ helpers
@@ -112,21 +97,59 @@ class ManualPollService:
                 f"UPDATE manual_polls SET {assignments} WHERE id = ?", values
             )
 
-    def _option_text(self, label: str, date_iso: str | None) -> str:
+    def _base_option_text(self, meta: dict) -> str:
+        label = str(meta.get("label", "?"))
+        date_iso = meta.get("date_iso")
         if date_iso:
             try:
-                local = from_iso(date_iso).astimezone(self.tz)
+                local = from_iso(str(date_iso)).astimezone(self.tz)
                 return f"{label} · {local.strftime('%d/%m')}"
             except ValueError:
                 pass
         return label
+
+    def _option_display_text(self, meta: dict) -> str:
+        """Testo opzione con anteprima volatile; non viene mai salvato nel DB."""
+        base = self._base_option_text(meta)
+        preview = self.preview_cache.get(
+            int(meta.get("chat_id", 0)), int(meta.get("message_id", 0))
+        )
+        if not preview:
+            return base[:MAX_POLL_OPTION_CHARS]
+        separator = " · "
+        remaining = MAX_POLL_OPTION_CHARS - len(base) - len(separator)
+        if remaining < 8:
+            return base[:MAX_POLL_OPTION_CHARS]
+        snippet = preview
+        if len(snippet) > remaining:
+            snippet = snippet[: remaining - 1].rstrip() + "…"
+        return (base + separator + snippet)[:MAX_POLL_OPTION_CHARS]
+
+    def _poll_buttons(self, data: list[dict]) -> list[list[tuple[str, str]]]:
+        buttons: list[list[tuple[str, str]]] = []
+        row: list[tuple[str, str]] = []
+        for meta in data:
+            base = self._base_option_text(meta)
+            topic_id = meta.get("topic_id")
+            url = message_link(
+                int(meta["chat_id"]),
+                int(meta["message_id"]),
+                thread_id=int(topic_id) if topic_id is not None else None,
+            )
+            row.append((f"🔗 {base}", url))
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        return buttons
 
     def _select_candidates(
         self, conn: sqlite3.Connection, count: int
     ) -> list[dict]:
         rows = conn.execute(
             """
-            SELECT m.chat_id, m.message_id, m.date_utc, m.reply_count,
+            SELECT m.chat_id, m.message_id, m.date_utc, m.topic_id, m.reply_count,
                    m.archive_header_id,
                    COALESCE((
                        SELECT SUM(r.count) FROM reaction_counts r
@@ -148,46 +171,16 @@ class ManualPollService:
             candidates.append(
                 {
                     "label": label,
-                    "text": self._option_text(label, date_iso),
                     "chat_id": int(row["chat_id"]),
                     "message_id": int(row["message_id"]),
                     "date_iso": date_iso,
+                    "topic_id": row["topic_id"],
                     "reaction_total": int(row["reaction_total"]),
                     "reply_count": int(row["reply_count"]),
                     "archive_header_id": row["archive_header_id"],
                 }
             )
         return candidates
-
-    def _listing_text(self, row: sqlite3.Row, data: list[dict]) -> str:
-        lines = [f"🗳 <b>{row['question']}</b> ({self.settings.timezone})"]
-        for idx, candidate in enumerate(data, 1):
-            label = str(candidate.get("label", "?"))
-            date_text = "?"
-            if candidate.get("date_iso"):
-                try:
-                    date_text = from_iso(candidate["date_iso"]).astimezone(
-                        self.tz
-                    ).strftime("%d/%m")
-                except ValueError:
-                    date_text = "?"
-            header_id = candidate.get("archive_header_id")
-            if header_id is not None:
-                link = channel_message_link(
-                    self.settings.private_channel_id, int(header_id)
-                )
-                label_html = f'<a href="{link}">{label}</a>'
-            else:
-                label_html = label
-            lines.append(
-                f"{idx}. {label_html} — {date_text} · ⭐ {int(candidate.get('reaction_total', 0))}"
-                f" · 💬 {int(candidate.get('reply_count', 0))}"
-            )
-        lines.append(
-            f"Candidati: {len(data)} · durata {format_duration_short(int(row['duration_seconds']))} · "
-            "sondaggio anonimo a scelta singola"
-        )
-        return "\n".join(lines)
 
     # ------------------------------------------------------------------ start
     async def start(
@@ -196,13 +189,13 @@ class ManualPollService:
         now = ensure_utc(now)
         seconds = int(duration.total_seconds())
         if seconds <= 0:
-            return "❌ Durata del sondaggio non valida."
+            return "Durata non valida"
         with self.db.transaction() as conn:
             candidates = self._select_candidates(conn, count)
             if len(candidates) < MANUAL_POLL_MIN_CANDIDATES:
                 return (
-                    "❌ Servono almeno 2 messaggi archiviati per creare un sondaggio "
-                    f"manuale (disponibili: {len(candidates)})."
+                    "Servono almeno 2 messaggi archiviati "
+                    f"(ora {len(candidates)})"
                 )
             question = (
                 "Sondaggio manuale — "
@@ -230,22 +223,18 @@ class ManualPollService:
             with self.db.read() as conn:
                 poll_row = get_poll_by_poll_id(conn, str(row["poll_id"]))
             close_text = (
-                format_local(from_iso(poll_row["close_at_utc"]), self.tz)
+                format_local(from_iso(poll_row["close_at_utc"]), self.tz, "%d/%m %H:%M")
                 if poll_row is not None
                 else "?"
             )
             return (
-                f"✅ Sondaggio manuale #{manual_id} avviato nel canale con "
-                f"{len(candidates)} candidati. Si chiude il {close_text} "
-                f"({self.settings.timezone})."
+                f"Sondaggio #{manual_id} online: {len(candidates)} opzioni · "
+                f"chiude il {close_text}"
             )
         if status == "pending":
-            return (
-                f"⏳ Sondaggio manuale #{manual_id} in preparazione: "
-                "verrà pubblicato appena possibile."
-            )
+            return f"Sondaggio #{manual_id} in coda"
         code = row["error_code"] if row is not None and row["error_code"] else "errore"
-        return f"❌ Impossibile pubblicare il sondaggio manuale (codice {code})."
+        return f"Sondaggio #{manual_id} non pubblicato (codice {code})"
 
     async def _process_pending(self, manual_id: int, now: datetime) -> str:
         row = self._get(manual_id)
@@ -261,42 +250,16 @@ class ManualPollService:
         if not isinstance(data, list):
             data = []
 
-        if row["listing_channel_message_id"] is None:
-            text = self._listing_text(row, data)
-            try:
-                listing_id = await self.gateway.send_message(
-                    channel_id, text, parse_mode="HTML"
-                )
-            except GatewayError as exc:
-                logger.warning(
-                    "Pubblicazione elenco sondaggio manuale fallita: codice=%s",
-                    exc.code,
-                )
-                if exc.retryable:
-                    return "pending"
-                self._update(
-                    manual_id,
-                    status="failed",
-                    error_code=exc.code,
-                    updated_at_utc=to_iso(now),
-                )
-                await self.notify_admins(
-                    f"Sondaggio manuale #{manual_id} non pubblicabile (codice {exc.code})."
-                )
-                return "failed"
-            self._update(
-                manual_id,
-                listing_channel_message_id=listing_id,
-                updated_at_utc=to_iso(now),
-            )
-
         self._update(
             manual_id, status="creating_poll", updated_at_utc=to_iso(now)
         )
         question = str(row["question"])
-        option_texts = [str(meta.get("text") or meta.get("label")) for meta in data]
+        option_texts = [self._option_display_text(meta) for meta in data]
+        buttons = self._poll_buttons(data)
         try:
-            sent = await self.gateway.send_poll(channel_id, question, option_texts)
+            sent = await self.gateway.send_poll(
+                channel_id, question, option_texts, buttons=buttons
+            )
         except GatewayError as exc:
             logger.warning(
                 "Creazione sondaggio manuale fallita: codice=%s", exc.code
@@ -315,7 +278,7 @@ class ManualPollService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                f"Impossibile creare il sondaggio manuale #{manual_id} (codice {exc.code})."
+                f"Impossibile creare il sondaggio manuale #{manual_id} (codice {exc.code})"
             )
             return "failed"
         close_at = now + timedelta(seconds=int(row["duration_seconds"]))
@@ -389,7 +352,7 @@ class ManualPollService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                f"Sondaggio manuale #{manual_id}: creazione interrotta da un riavvio: serve verifica manuale."
+                f"Sondaggio manuale #{manual_id}: creazione interrotta da un riavvio: serve un admin"
             )
 
     # ------------------------------------------------------------- tiebreak
@@ -407,7 +370,7 @@ class ManualPollService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                f"Sondaggio manuale #{manual_id}: sondaggio originale mancante per lo spareggio."
+                f"Sondaggio manuale #{manual_id}: sondaggio originale mancante per lo spareggio"
             )
             return
         options = get_options(poll_row)
@@ -420,7 +383,7 @@ class ManualPollService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                f"Sondaggio manuale #{manual_id}: conteggi non disponibili per lo spareggio."
+                f"Sondaggio manuale #{manual_id}: conteggi non disponibili per lo spareggio"
             )
             return
         top = max(int(c["voter_count"]) for c in counts)
@@ -444,11 +407,17 @@ class ManualPollService:
         self._update(
             manual_id, status="creating_tiebreak", updated_at_utc=to_iso(now)
         )
-        question = f"Spareggio — {row['question']}"
-        option_texts = [str(meta.get("text") or meta.get("label")) for meta in tied]
+        created_text = (
+            from_iso(row["created_at_utc"]).astimezone(self.tz).strftime("%d/%m")
+        )
+        question = f"Spareggio · Sondaggio manuale {created_text}"
+        option_texts = [self._option_display_text(meta) for meta in tied]
+        buttons = self._poll_buttons(tied)
         channel_id = self.settings.private_channel_id
         try:
-            sent = await self.gateway.send_poll(channel_id, question, option_texts)
+            sent = await self.gateway.send_poll(
+                channel_id, question, option_texts, buttons=buttons
+            )
         except GatewayError as exc:
             logger.warning(
                 "Creazione spareggio sondaggio manuale fallita: codice=%s", exc.code
@@ -467,7 +436,7 @@ class ManualPollService:
                 updated_at_utc=to_iso(now),
             )
             await self.notify_admins(
-                f"Impossibile creare lo spareggio del sondaggio manuale #{manual_id} (codice {exc.code})."
+                f"Impossibile creare lo spareggio del sondaggio manuale #{manual_id} (codice {exc.code})"
             )
             return
         close_at = now + timedelta(hours=self.settings.tiebreak_vote_hours)
@@ -584,7 +553,7 @@ class ManualPollService:
                 (code, to_iso(now), manual_id),
             )
         await self.notify_admins(
-            f"Sondaggio manuale #{manual_id}: chiusura non riuscita (codice {code}): serve verifica manuale."
+            f"Sondaggio manuale #{manual_id}: chiusura non riuscita (codice {code}): serve un admin"
         )
 
     async def _resolve_poll(
@@ -671,10 +640,8 @@ class ManualPollService:
                     labels = ", ".join(str(r.get("label")) for r in tied_sorted)
                     first_label = str(tied_sorted[0].get("label"))
                     notify_text = (
-                        f"Parità persistente nel sondaggio manuale #{manual_id} "
-                        f"(candidati: {labels}). Nessun vincitore scelto. "
-                        f"Usa: /risolvi sondaggio {manual_id} <ETICHETTA> "
-                        f"(es. /risolvi sondaggio {manual_id} {first_label})."
+                        f"Parità sondaggio #{manual_id}: {labels}. "
+                        f"Risolvi con /risolvi sondaggio {manual_id} {first_label}"
                     )
             else:
                 winner = tied[0]
@@ -732,18 +699,20 @@ class ManualPollService:
         wanted = label.strip().upper()
         row = self._get(manual_id)
         if row is None:
-            return f"❌ Nessun sondaggio manuale trovato con ID #{manual_id}."
+            return f"Nessun sondaggio manuale con ID #{manual_id}"
+        if row["status"] == "resolved":
+            return "Già risolto"
         if row["status"] != "awaiting_admin" or row["error_code"] != "tiebreak_tie":
             return (
-                f"ℹ️ Il sondaggio manuale #{manual_id} non è in attesa di una "
-                f"parità da risolvere (stato: {row['status']})."
+                f"Sondaggio #{manual_id} non in attesa "
+                f"(stato: {row['status']})"
             )
         try:
             results = json.loads(row["results_json"] or "[]")
         except (ValueError, TypeError):
             results = []
         if not isinstance(results, list) or not results:
-            return "❌ Dati dei candidati non disponibili: risoluzione manuale necessaria."
+            return "Dati candidati mancanti"
         top = max(int(r.get("voter_count", 0)) for r in results if isinstance(r, dict))
         tied = [
             r
@@ -753,9 +722,9 @@ class ManualPollService:
         tied.sort(key=lambda r: str(r.get("label")))
         labels = [str(r.get("label")) for r in tied]
         if len(tied) < 2:
-            return f"ℹ️ Il sondaggio manuale #{manual_id} non presenta una parità in attesa."
+            return "Nessuna parità in attesa"
         if wanted not in labels:
-            return f"❌ Etichetta non valida. Candidati in parità: {', '.join(labels)}."
+            return f"Etichetta non valida: {' o '.join(labels)}"
         chosen = next(r for r in tied if str(r.get("label")) == wanted)
         rest = [
             r
@@ -786,12 +755,9 @@ class ManualPollService:
                 ),
             )
             if cur.rowcount != 1:
-                return f"ℹ️ Il sondaggio manuale #{manual_id} è già stato risolto."
+                return "Già risolto"
         await self._announce_winner(manual_id, now)
-        return (
-            f"✅ Parità del sondaggio manuale #{manual_id} risolta: vince {wanted}. "
-            "Vincitore annunciato nel canale."
-        )
+        return f"Fatto: vince {wanted}"
 
     async def _announce_winner(self, manual_id: int, now: datetime) -> None:
         row = self._get(manual_id)
@@ -827,8 +793,7 @@ class ManualPollService:
         else:
             label_html = label
         text = (
-            f"🏆 <b>{row['question']}</b> — Vince {label_html} "
-            f"con {int(winner.get('voter_count', 0))} voti"
+            f"Vince {label_html} · {int(winner.get('voter_count', 0))} voti"
         )
         try:
             msg_id = await self.gateway.send_message(

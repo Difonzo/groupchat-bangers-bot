@@ -76,6 +76,15 @@ class RetentionService:
                             protected.add((int(item["chat_id"]), int(item["message_id"])))
                         except (TypeError, ValueError):
                             pass
+        # Candidati con voto banger ancora aperto o in eliminazione.
+        voting_rows = conn.execute(
+            """
+            SELECT chat_id, message_id FROM banger_votes
+            WHERE status NOT IN ('approved', 'rejected', 'failed')
+            """
+        ).fetchall()
+        for row in voting_rows:
+            protected.add((int(row["chat_id"]), int(row["message_id"])))
         # Candidati di sondaggi manuali non conclusi (inclusi quelli in attesa admin).
         manuals = conn.execute(
             """

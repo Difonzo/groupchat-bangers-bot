@@ -58,7 +58,7 @@ Se un token è già finito in un commit (anche rimosso in seguito):
       il nome della variabile).
 - [ ] Il database contiene solo i metadati previsti (nessun testo dei
       messaggi del gruppo, nessun ID autore reaction/votante, nessun voto
-      associato a una persona).
+      associato a una persona; le anteprime per i sondaggi restano solo in RAM).
 - [ ] I backup sono fuori dal repository e con permessi privati.
 
 ## 4. Dati e stanza di produzione
@@ -70,11 +70,12 @@ Se un token è già finito in un commit (anche rimosso in seguito):
 - [ ] Backup del solo database SQLite in directory privata, con permessi
       `600`, custoditi separatamente dal file ambiente.
 - [ ] Il bot è amministratore del gruppo con i soli permessi necessari e
-      amministratore del canale privato con il solo permesso di pubblicazione
-      messaggi.
+      amministratore del canale privato con i permessi di pubblicazione ed
+      eliminazione messaggi (serve per rimuovere i candidati bocciati dal voto).
 - [ ] Il canale privato è accessibile solo alle persone autorizzate.
 - [ ] I membri del gruppo sono stati informati che il bot osserva i messaggi
-      mentre è attivo e inoltra quelli selezionati con il contesto.
+      mentre è attivo, inoltra quelli candidati con il contesto e che il canale
+      privato decide con un voto segreto quali restano.
 
 ## 5. Se il token del bot viene esposto: revoca con BotFather
 
